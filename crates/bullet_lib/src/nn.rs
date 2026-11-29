@@ -52,6 +52,7 @@ pub mod optimiser {
         pub decay: f32,
         pub beta1: f32,
         pub beta2: f32,
+        pub eps: f32,
         pub min_weight: f32,
         pub max_weight: f32,
     }
@@ -61,6 +62,7 @@ pub mod optimiser {
             radam::RAdamParams {
                 beta1: value.beta1,
                 beta2: value.beta2,
+                eps: value.eps,
                 n_sma_threshold: 5.0,
                 decay: value.decay,
                 clip: Some((value.min_weight, value.max_weight)),

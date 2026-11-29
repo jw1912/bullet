@@ -20,13 +20,14 @@ pub struct AdamWParams {
     pub decay: f32,
     pub beta1: f32,
     pub beta2: f32,
+    pub eps: f32,
     pub min_weight: f32,
     pub max_weight: f32,
 }
 
 impl Default for AdamWParams {
     fn default() -> Self {
-        Self { decay: 0.01, beta1: 0.9, beta2: 0.999, min_weight: -1.98, max_weight: 1.98 }
+        Self { decay: 0.01, beta1: 0.9, beta2: 0.999, eps: 1e-8, min_weight: -1.98, max_weight: 1.98 }
     }
 }
 
@@ -57,7 +58,7 @@ impl AdamWParams {
         let momentum = self.beta1 * momentum + (1.0 - self.beta1) * grad;
         let velocity = self.beta2 * velocity + (1.0 - self.beta2) * grad * grad;
 
-        let step = momentum * (velocity.sqrt() + 1e-8).recip();
+        let step = momentum * (velocity.sqrt() + self.eps).recip();
         let weight = (weight - rate * step).max(self.min_weight).min(self.max_weight);
 
         weight_buf.write(tid, weight);
