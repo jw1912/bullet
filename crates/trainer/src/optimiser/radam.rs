@@ -21,6 +21,7 @@ use super::{OptimiserState, utils};
 pub struct RAdamParams {
     pub beta1: f32,
     pub beta2: f32,
+    pub epsilon: f32,
     pub n_sma_threshold: f32,
     pub decay: f32,
     pub clip: Option<(f32, f32)>,
@@ -28,7 +29,7 @@ pub struct RAdamParams {
 
 impl Default for RAdamParams {
     fn default() -> Self {
-        Self { beta1: 0.9, beta2: 0.999, n_sma_threshold: 5.0, decay: 0.0, clip: None }
+        Self { beta1: 0.9, beta2: 0.999, epsilon: 1e-8, n_sma_threshold: 5.0, decay: 0.0, clip: None }
     }
 }
 
@@ -66,7 +67,7 @@ impl RAdamParams {
 
         // `denom` is written as 0 or 1, and picks out whether the step is scaled
         // by `1 / (sqrt(v) + eps)` - as a lerp, since there is no select op
-        let scale = 1.0 - denom + denom * (velocity.sqrt() + 1e-8).recip();
+        let scale = 1.0 - denom + denom * (velocity.sqrt() + self.epsilon).recip();
         let step = momentum * scale;
         let weight = (weight - rate * step).max(min).min(max);
 
