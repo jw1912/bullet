@@ -214,13 +214,12 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
                 self.clip_zero_op = Some(op);
             }
 
-            for (id, _) in self.state.iter() {
+            for (ordinal, (id, _)) in self.state.iter().enumerate() {
                 if gradients.get(id).is_none() {
                     continue;
                 }
                 if !self.clip_sq_ops.contains_key(id) {
                     let size = self.weights.get(id).unwrap().size();
-                    let ordinal = self.state.iter().position(|(k, _)| k == id).unwrap();
                     let sq = Arc::new(
                         grad_clip::build_sq2_op(size, self.device.props())
                             .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
