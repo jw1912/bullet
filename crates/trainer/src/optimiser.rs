@@ -209,7 +209,7 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
 
             if self.clip_zero_op.is_none() {
                 let op = grad_clip::build_zero_op(total_weights, self.device.props())
-                    .unwrap()
+                    .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
                     .compile(self.device.clone())?;
                 self.clip_zero_op = Some(op);
             }
@@ -222,11 +222,13 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
                     let size = self.weights.get(id).unwrap().size();
                     let ordinal = self.state.iter().position(|(k, _)| k == id).unwrap();
                     let sq = Arc::new(
-                        grad_clip::build_sq2_op(size, self.device.props()).unwrap().compile(self.device.clone())?,
+                        grad_clip::build_sq2_op(size, self.device.props())
+                            .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
+                            .compile(self.device.clone())?,
                     );
                     let part = Arc::new(
                         grad_clip::build_partial_op(size, ordinal, total_weights, self.device.props())
-                            .unwrap()
+                            .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
                             .compile(self.device.clone())?,
                     );
                     let tmp = Buffer::zeroed(&self.device, DType::F32, size)?;
@@ -238,7 +240,7 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
 
             if self.clip_scale_fold_op.is_none() {
                 let op = grad_clip::build_scale_fold_op(total_weights, max_norm, self.device.props())
-                    .unwrap()
+                    .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
                     .compile(self.device.clone())?;
                 self.clip_scale_fold_op = Some(op);
             }
