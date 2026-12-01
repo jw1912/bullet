@@ -30,6 +30,8 @@ pub fn build_sq2_op(size: usize, props: &DeviceProps) -> Result<KernelSrc, IRErr
 /// values starting at `i * PARTIAL_ELEMS` and atomically adds the partial sum
 /// into `TOTALS[weight_ordinal]`. The number of atomics is
 /// `size / PARTIAL_ELEMS` per weight, independent of the element count.
+/// The last chunk may be incomplete; its thread only reads the elements that
+/// exist, so no read goes past the end of the buffer.
 pub fn build_partial_op(
     size: usize,
     weight_ordinal: usize,
@@ -46,10 +48,21 @@ pub fn build_partial_op(
     let totals_buf = builder.new_buffer(totals_ty);
 
     let tid = builder.tid();
+    // The last chunk is short if the size is not a multiple of PARTIAL_ELEMS.
+    // Only its elements are read; the missing ones contribute zero.
+    let tail = size % PARTIAL_ELEMS;
     let mut acc = builder.new_constant(0.0, 0);
     for k in 0..PARTIAL_ELEMS {
         let idx = tid * (PARTIAL_ELEMS as i32) + (k as i32);
-        acc = acc + tmp_buf.read(idx, 0);
+        let val = if tail == 0 || k < tail {
+            tmp_buf.read(idx, 0)
+        } else {
+            // `idx < size` as an i32 flag, i.e. `size - idx - 1 >= 0`.
+            let limit = builder.new_constant(size as i32, 0);
+            let in_bounds = (limit - idx - 1).is_non_negative();
+            tmp_buf.conditional_read(idx, in_bounds, 0.0, 0)
+        };
+        acc = acc + val;
     }
     let ordinal = builder.new_constant(DValue::I32(weight_ordinal as i32), 0);
     totals_buf.atomic_add(ordinal, acc);
