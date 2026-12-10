@@ -100,7 +100,7 @@ pub struct Optimiser<G: Gpu, S: OptimiserState<G>> {
     clip_sq_ops: HashMap<String, Arc<CompiledKernel<G>>>,
     clip_totals: Option<Arc<Buffer<G>>>,
     clip_zero_op: Option<CompiledKernel<G>>,
-    clip_scale_fold_op: Option<CompiledKernel<G>>,
+    clip_scale_fold_op: Option<(CompiledKernel<G>, f32)>,
     gf_buf: Option<Arc<Buffer<G>>>,
 }
 
@@ -144,7 +144,8 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
     }
 
     /// Clips the global gradient norm to `max_norm` before applying updates.
-    /// `None` disables clipping.
+    /// `None` disables clipping. Changing `max_norm` mid-training rebuilds the
+    /// scale-fold kernel on the next update.
     pub fn set_grad_clip(&mut self, max_norm: Option<f32>) {
         self.grad_clip = max_norm;
     }
@@ -237,11 +238,11 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
                 }
             }
 
-            if self.clip_scale_fold_op.is_none() {
+            if self.clip_scale_fold_op.as_ref().map(|(_, baked)| *baked != max_norm) != Some(false) {
                 let op = grad_clip::build_scale_fold_op(total_weights, max_norm, self.device.props())
                     .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
                     .compile(self.device.clone())?;
-                self.clip_scale_fold_op = Some(op);
+                self.clip_scale_fold_op = Some((op, max_norm));
             }
 
             let gf_buf = match &self.gf_buf {
@@ -266,7 +267,7 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
                 }
             }
 
-            let scale_op = self.clip_scale_fold_op.as_ref().unwrap();
+            let (scale_op, _) = self.clip_scale_fold_op.as_ref().unwrap();
             sync.push_kernel(scale_op.execute(
                 stream.clone(),
                 vec![gradient_factor.clone(), totals.clone()],
