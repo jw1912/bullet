@@ -257,7 +257,7 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
             let zero_op = self.clip_zero_op.as_ref().unwrap();
             sync.push_kernel(zero_op.execute(stream.clone(), vec![], vec![totals.clone()])?);
 
-            for (id, _) in self.state.iter() {
+            for id in self.state.keys() {
                 if let Some(grads) = gradients.get(id) {
                     let tmp = self.clip_tmp.get(id).unwrap();
                     let sq = self.clip_sq_ops.get(id).unwrap();
