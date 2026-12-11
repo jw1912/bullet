@@ -173,6 +173,14 @@ impl PointwiseIR {
         self.ir.add_op([buf, idx, val], PointwiseOp::AtomicAdd(io)).map(|_| ())
     }
 
+    /// Removes `buf` from the set of buffers that must be zeroed before this
+    /// kernel is launched. Only meaningful for atomically accumulated buffers
+    /// that the caller zeroes manually, e.g. via a host copy on the same
+    /// stream before the kernel.
+    pub fn zero_externally(&mut self, buf: NodeId) {
+        self.needs_zero.remove(&buf);
+    }
+
     pub fn broadcast(&mut self, node: NodeId, p2size: u8) -> Result<NodeId, IRError> {
         let PType::Variable { ty, p2size: 0 } = self.ir.node(node)?.ty() else {
             return Err("Only scalar variables allowed in broadcast!".into());

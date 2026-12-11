@@ -1,19 +1,20 @@
 pub mod adam;
 pub mod clip;
 pub mod decay;
+pub mod grad_clip;
 pub mod radam;
 pub mod ranger;
 pub mod utils;
 pub mod wrap;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Debug,
     fs::File,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use bullet_compiler::tensor::TValue;
+use bullet_compiler::tensor::{DType, TValue};
 use bullet_gpu::{
     buffer::{Buffer, SyncOnValue},
     kernel::CompiledKernel,
@@ -83,6 +84,12 @@ pub trait OptimiserState<G: Gpu>: Sized {
     fn write_to_checkpoint(map: &BTreeMap<String, &Self>, path: &str) -> Result<(), G::Error>;
 
     fn set_params(&mut self, params: Self::Params) -> Result<(), G::Error>;
+
+    /// The max gradient norm for this state if it participates in global norm
+    /// clipping, otherwise `None`. Default: `None`.
+    fn clip_max_norm(&self) -> Option<f32> {
+        None
+    }
 }
 
 pub struct Optimiser<G: Gpu, S: OptimiserState<G>> {
@@ -93,6 +100,13 @@ pub struct Optimiser<G: Gpu, S: OptimiserState<G>> {
     post_update: Vec<Box<dyn AdditionalUpdate<G>>>,
     cpu_weights: RwLock<ModelWeights>,
     definition: ModelDefinition,
+    // Gradient clipping scratch state, lazily initialised on first use.
+    clip_sq_ops: HashMap<String, Arc<CompiledKernel<G>>>,
+    clip_part_ops: HashMap<String, Arc<CompiledKernel<G>>>,
+    clip_tmp: HashMap<String, Arc<Buffer<G>>>,
+    clip_totals: Option<Arc<Buffer<G>>>,
+    clip_scale_fold_op: Option<(CompiledKernel<G>, f32)>,
+    gf_buf: Option<Arc<Buffer<G>>>,
 }
 
 pub trait AdditionalUpdate<G: Gpu>: 'static {
@@ -123,6 +137,12 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
             cpu_weights: RwLock::new(weights),
             definition,
             device,
+            clip_sq_ops: HashMap::new(),
+            clip_part_ops: HashMap::new(),
+            clip_tmp: HashMap::new(),
+            clip_totals: None,
+            clip_scale_fold_op: None,
+            gf_buf: None,
         })
     }
 
@@ -162,7 +182,7 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
     pub fn update<'a>(
         &'a mut self,
         stream: &Arc<Stream<G>>,
-        gradient_factor: Arc<Buffer<G>>,
+        mut gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
         gradients: &TensorMap<G>,
     ) -> OptimiserUpdateResult<'a, G> {
@@ -170,6 +190,95 @@ impl<G: Gpu, S: OptimiserState<G>> Optimiser<G, S> {
 
         for additional in &mut self.pre_update {
             sync.extend_by(additional.apply_update(&self.weights)?);
+        }
+
+        let clipping_enabled = self.state.values().any(|single| single.clip_max_norm().is_some());
+        let mut totals: Option<Arc<Buffer<G>>> = None;
+        if clipping_enabled {
+            let totals_buf = self
+                .clip_totals
+                .get_or_insert_with(|| Buffer::zeroed(&self.device, DType::F32, 1).expect("clip_totals allocation"));
+            totals = Some(totals_buf.clone());
+            let guard = totals_buf.acquire(stream.clone())?;
+            unsafe {
+                stream.memset(guard.ptr(), totals_buf.bytes(), 0)?;
+            }
+
+            for (id, single) in &mut self.state {
+                if single.clip_max_norm().is_none() {
+                    continue;
+                }
+                let Some(_grads) = gradients.get(id) else {
+                    continue;
+                };
+                let size = self.weights.get(id).unwrap().size();
+                let props = self.device.props();
+                if !self.clip_sq_ops.contains_key(id) {
+                    let sq = Arc::new(
+                        grad_clip::build_sq2_op(size, props)
+                            .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
+                            .compile(self.device.clone())?,
+                    );
+                    let part = Arc::new(
+                        grad_clip::build_partial_op(size, props)
+                            .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
+                            .compile(self.device.clone())?,
+                    );
+                    let tmp = Buffer::zeroed(&self.device, DType::F32, size)?;
+                    self.clip_sq_ops.insert(id.clone(), sq);
+                    self.clip_part_ops.insert(id.clone(), part);
+                    self.clip_tmp.insert(id.clone(), tmp);
+                }
+            }
+
+            for id in self.state.keys() {
+                if !self.clip_sq_ops.contains_key(id) {
+                    continue;
+                }
+                let Some(grads) = gradients.get(id) else {
+                    continue;
+                };
+                let sq = self.clip_sq_ops.get(id).unwrap();
+                let part = self.clip_part_ops.get(id).unwrap();
+                let tmp = self.clip_tmp.get(id).unwrap();
+                sync.push_kernel(sq.execute(stream.clone(), vec![grads.clone()], vec![tmp.clone()])?);
+                sync.push_kernel(part.execute(
+                    stream.clone(),
+                    vec![tmp.clone()],
+                    vec![totals.clone().expect("clip totals must exist when clipping enabled")],
+                )?);
+            }
+        }
+
+        if let Some(totals) = &totals {
+            let max_norms: Vec<f32> = self.state.values().filter_map(|single| single.clip_max_norm()).collect();
+            if !max_norms.windows(2).all(|w| w[0] == w[1]) {
+                return Err(<G as Gpu>::Error::from(
+                    "all clip_max_norm values must be identical for global clipping".to_string(),
+                ));
+            }
+            let max_norm = max_norms.into_iter().next().expect("clipping_enabled implies a max_norm");
+            let rebuild = self.clip_scale_fold_op.as_ref().map(|(_, baked)| *baked != max_norm).unwrap_or(true);
+            if rebuild {
+                let op = grad_clip::build_scale_fold_op(max_norm, self.device.props())
+                    .map_err(|e| <G as Gpu>::Error::from(e.to_string()))?
+                    .compile(self.device.clone())?;
+                self.clip_scale_fold_op = Some((op, max_norm));
+            }
+            let gf_buf = self
+                .gf_buf
+                .clone()
+                .unwrap_or_else(|| Buffer::zeroed(&self.device, DType::F32, 1).expect("gf_buf allocation"));
+            if self.gf_buf.is_none() {
+                self.gf_buf = Some(gf_buf.clone());
+            }
+            let (scale_op, _) = self.clip_scale_fold_op.as_ref().unwrap();
+            sync.push_kernel(scale_op.execute(
+                stream.clone(),
+                vec![gradient_factor.clone(), totals.clone()],
+                vec![gf_buf.clone()],
+            )?);
+            gradient_factor = gf_buf;
         }
 
         for (id, single) in &mut self.state {
