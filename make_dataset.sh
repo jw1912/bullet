@@ -10,7 +10,7 @@ OLD="hobbes-6.vf hobbes-7.vf hobbes-8.vf hobbes-9.vf hobbes-10.vf
      hobbes-36-20k.vf hobbes-36.vf hobbes-37-20k.vf hobbes-38.vf
      hobbes-38-2.vf hobbes-42.vf"
 
-BEST="hobbes-42-12k-dfrc.vf hobbes-42-12k-std-2.vf hobbes-42-12k-std-3.vf hobbes-46-12k.vf"
+BEST="hobbes-42-12k-dfrc.vf hobbes-42-12k-std-2.vf hobbes-42-12k-std-3.vf hobbes-46-12k.vf hobbes-48-12k.vf"
 
 $BULLET viribinpack interleave $OLD $BEST --output hobbes-all.vf
 rm $OLD
