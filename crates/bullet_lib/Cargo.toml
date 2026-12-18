@@ -64,3 +64,8 @@ path = "../../examples/advanced/main.rs"
 [[example]]
 name = "hobbes"
 path = "../../examples/hobbes/main.rs"
+
+[[example]]
+name = "calvin"
+path = "../../examples/calvin/main.rs"
+
