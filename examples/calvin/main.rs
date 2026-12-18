@@ -59,7 +59,6 @@ fn main() {
         .optimiser(AdamW)
         .inputs(ChessBucketsMirrored::new(BUCKET_LAYOUT))
         .save_format(&[
-            // merge in the factoriser weights
             SavedFormat::id("l0w")
                 .transform(|store, weights| {
                     let factoriser = store.get("l0f").values.f32().repeat(INPUT_BUCKETS);
