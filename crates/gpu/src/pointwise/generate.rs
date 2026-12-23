@@ -1,16 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bullet_compiler::tensor::{
-    DValue, IRTrace, Size,
+    DType, DValue, IRTrace, Size,
     operation::{
-        BroadcastAcrossDimension, CABinaryOp, PadAcrossDimension, Power, ReduceAcrossDimension, Reduction,
-        ScalarConstant, Select, SelectPad, SliceAcrossDimension, SparseMatmul, SparseMatmulBwdMulti, SubGraph, UnaryOp,
+        BroadcastAcrossDimension, CABinaryOp, GatherRows, GatherRowsBwd, PadAcrossDimension, Power,
+        ReduceAcrossDimension, Reduction, ScalarConstant, Select, SelectPad, SliceAcrossDimension, SparseMatmul,
+        SparseMatmulBwdMulti, SubGraph, UnaryOp,
     },
 };
 
-use crate::runtime::DeviceProps;
+use crate::runtime::{CUDA_WARP_SIZE, DeviceProps};
 
 use super::{PointwiseBuf, PointwiseBuilder, PointwiseIR};
+
+/// Whether a reduction can be done by summing over each warp, and accumulating the
+/// result of that once per warp
+fn is_warp_sum(reduce: &ReduceAcrossDimension, props: &DeviceProps) -> bool {
+    props.supports_warp_sum()
+        && reduce.reduction() == Reduction::Sum
+        && matches!(reduce.dtype(), DType::F32 | DType::I32)
+        && reduce.inner().get() == 1
+        && reduce.dimen().is_multiple_of(CUDA_WARP_SIZE.into())
+}
 
 pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(PointwiseIR, bool)>, IRTrace> {
     let ir = sub.internal_graph();
@@ -90,10 +101,27 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (select_pad.output_size(), Size::from(1))
+        } else if let Some(gather) = data.downcast::<GatherRows>() {
+            if !(ir.is_input(op.inputs()[0])? && ir.is_input(op.inputs()[1])?) {
+                return Ok(None);
+            }
+
+            (gather.gathered_size(), gather.cols)
+        } else if let Some(GatherRowsBwd(gather)) = data.downcast::<GatherRowsBwd>() {
+            if !ir.is_input(op.inputs()[1])? || !ir.is_output(op.outputs()[0]) {
+                return Ok(None);
+            }
+
+            (gather.gathered_size(), Size::from(1))
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
-            if let Some(warp_size) = props.warp_size()
-                && reduce.reduction() == Reduction::Sum
-                && ir.is_output(op.outputs()[0])
+            if reduce.reduction() != Reduction::Sum || !ir.is_output(op.outputs()[0]) {
+                return Ok(None);
+            }
+
+            if is_warp_sum(reduce, props) {
+                // each reduction must still be split into whole warps once vectorised
+                (reduce.input_size(), reduce.dimen() / CUDA_WARP_SIZE.into())
+            } else if let Some(warp_size) = props.warp_size()
                 && reduce.inner().is_multiple_of(usize::from(warp_size).into())
             {
                 (reduce.input_size(), Size::from(1))
@@ -266,6 +294,18 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let fallback = DValue::zero(select_pad.dtype);
 
             mapping.insert(op.outputs()[0], values.conditional_read(idx, cond, fallback, p2size));
+        } else if let Some(gather) = data.downcast::<GatherRows>() {
+            let matrix = *inp_buf_map.get(&op.inputs()[0]).unwrap();
+            let indices = *inp_buf_map.get(&op.inputs()[1]).unwrap();
+            mapping.insert(op.outputs()[0], matrix.gather_rows(indices, *gather, p2size));
+        } else if let Some(GatherRowsBwd(gather)) = data.downcast::<GatherRowsBwd>() {
+            assert_eq!(p2size, 0);
+            let out = op.outputs()[0];
+            let Some(values) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
+            let indices = *inp_buf_map.get(&op.inputs()[1]).unwrap();
+            out_buf_map.get(&out).unwrap().gather_rows_bwd(indices, values, *gather);
+
+            handled_writes.insert(out);
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
@@ -275,10 +315,15 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let inner = i32::try_from(reduce.inner().get()).unwrap();
 
             let tid = builder.tid();
-            let inner_idx = tid.rem(inner);
-            let outer_idx = tid.div(inner * dimen);
 
-            dest.atomic_add(inner * outer_idx + inner_idx, value);
+            if is_warp_sum(reduce, props) {
+                dest.warp_sum_atomic_add(tid.div(dimen / p2actual as i32), value);
+            } else {
+                let inner_idx = tid.rem(inner);
+                let outer_idx = tid.div(inner * dimen);
+
+                dest.atomic_add(inner * outer_idx + inner_idx, value);
+            }
 
             handled_writes.insert(out);
         } else {
@@ -393,6 +438,37 @@ mod tests {
         assert!(!fuses(32, Some(64)));
         assert!(!fuses(12, Some(32)));
         assert!(!fuses(64, None));
+    }
+
+    /// Reductions over the innermost dimension fuse on CUDA alone, vectorised as
+    /// far as leaves a multiple of the warp size threads for each reduction.
+    #[test]
+    fn warp_sum_widths() {
+        let width = |dimen: usize, props: &DeviceProps| {
+            let b = IRBuilder::default();
+            let x = b.add_input(4 * dimen, DType::F32);
+            let r = x.reduce_sum([4, dimen], 1).unwrap();
+            let sub = SubGraph::new(b.build([r]), vec![x.node()], vec![r.node()]).unwrap();
+
+            let ir = super::generate(&sub, props).unwrap()?.0;
+            assert!(ir.source_code("kernel", props).unwrap().contains("__shfl_xor_sync"));
+            Some(4 * dimen / ir.size().get())
+        };
+
+        for (dimen, expected) in
+            [(16, None), (48, None), (32, Some(1)), (96, Some(1)), (64, Some(2)), (128, Some(4)), (1024, Some(4))]
+        {
+            assert_eq!(width(dimen, &props()), expected, "{dimen}");
+        }
+
+        for (dialect, warp_size, is_rocm) in [
+            (Dialect::CudaHip, Some(32), true),
+            (Dialect::CudaHip, Some(64), false),
+            (Dialect::CudaHip, None, false),
+            (Dialect::Msl, Some(32), false),
+        ] {
+            assert_eq!(width(128, &DeviceProps::testing(dialect, warp_size, is_rocm)), None);
+        }
     }
 
     /// The AMD scalar-load hint is only valid on ROCm, and only when the rows each

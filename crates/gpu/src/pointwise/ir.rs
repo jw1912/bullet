@@ -7,7 +7,7 @@ use bullet_compiler::{
     ir::{IR, IRError, NodeId, TypeSystem},
     tensor::{
         DType, DValue, IRTrace, Size, TType,
-        operation::{CABinary, SparseMatmul, Unary},
+        operation::{CABinary, GatherRows, SparseMatmul, Unary},
     },
 };
 
@@ -17,7 +17,7 @@ use crate::{
         operations::{MemIO, PType, PointwiseOp},
         write::{code_str, half_conversions, tystr},
     },
-    runtime::{DeviceProps, Dialect, Dim3},
+    runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect, Dim3},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -150,6 +150,27 @@ impl PointwiseIR {
     }
 
     pub fn atomic_add(&mut self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<(), IRError> {
+        self.accumulate(buf, idx, val, PointwiseOp::AtomicAdd)
+    }
+
+    /// `idx` must be the same for all threads in a warp, and every thread in a warp
+    /// must be active, i.e. the number of threads launched must be a multiple of the
+    /// warp size
+    pub fn warp_sum_atomic_add(&mut self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<(), IRError> {
+        if !self.size.is_multiple_of(CUDA_WARP_SIZE.into()) {
+            return Err("Warp sums require whole warps!".into());
+        }
+
+        self.accumulate(buf, idx, val, PointwiseOp::WarpSumAtomicAdd)
+    }
+
+    fn accumulate(
+        &mut self,
+        buf: NodeId,
+        idx: NodeId,
+        val: NodeId,
+        op: impl FnOnce(MemIO) -> PointwiseOp,
+    ) -> Result<(), IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -170,7 +191,7 @@ impl PointwiseIR {
 
         self.written_to.insert(buf);
         self.needs_zero.insert(buf);
-        self.ir.add_op([buf, idx, val], PointwiseOp::AtomicAdd(io)).map(|_| ())
+        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
     }
 
     pub fn broadcast(&mut self, node: NodeId, p2size: u8) -> Result<NodeId, IRError> {
@@ -313,6 +334,51 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid, gradients], op).map(|_| ())
     }
 
+    pub fn gather_rows(
+        &mut self,
+        matrix: NodeId,
+        indices: NodeId,
+        p2size: u8,
+        gather: GatherRows,
+    ) -> Result<NodeId, IRError> {
+        let PType::Pointer(ty) = self.ir.node(matrix)?.ty() else {
+            return Err("Only pointer allowed!".into());
+        };
+
+        let PType::Pointer(DType::I32) = self.ir.node(indices)?.ty() else {
+            return Err("Only integer pointer allowed!".into());
+        };
+
+        let op = PointwiseOp::GatherRows { rows: gather.rows.get(), cols: gather.cols.get(), ty, p2size };
+
+        self.read_from.insert(matrix);
+        self.read_from.insert(indices);
+        self.ir.add_op([matrix, indices, self.tid], op).map(|x| x[0])
+    }
+
+    pub fn gather_rows_bwd(
+        &mut self,
+        matrix: NodeId,
+        indices: NodeId,
+        values: NodeId,
+        gather: GatherRows,
+    ) -> Result<(), IRError> {
+        let PType::Pointer(ty) = self.ir.node(matrix)?.ty() else {
+            return Err("Only pointer allowed!".into());
+        };
+
+        let PType::Pointer(DType::I32) = self.ir.node(indices)?.ty() else {
+            return Err("Only integer pointer allowed!".into());
+        };
+
+        let op = PointwiseOp::GatherRowsBwd { rows: gather.rows.get(), cols: gather.cols.get(), ty };
+
+        self.needs_zero.insert(matrix);
+        self.read_from.insert(indices);
+        self.written_to.insert(matrix);
+        self.ir.add_op([matrix, indices, self.tid, values], op).map(|_| ())
+    }
+
     pub fn eliminate_common_subexprs(&mut self) -> Result<(), IRTrace> {
         let mut seen: BTreeMap<Vec<NodeId>, Vec<(PointwiseOp, Vec<NodeId>)>> = BTreeMap::new();
 
@@ -430,6 +496,17 @@ impl PointwiseIR {
                 P::Read(io) | P::Write(io) | P::AtomicAdd(io) | P::ConditionalRead(io, _) => {
                     let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
                     cost += estcost(bytes_per_thread, io.p2size);
+                }
+                P::WarpSumAtomicAdd(io) => {
+                    cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);
+                }
+                // matrix elements are not contiguous, so are read as scalars
+                P::GatherRows { ty, p2size, .. } => {
+                    let bytes_per_thread = ty.bytes() * 2usize.pow(u32::from(p2size));
+                    cost += estcost(DType::I32.bytes() + bytes_per_thread, 0);
+                }
+                P::GatherRowsBwd { ty, .. } => {
+                    cost += estcost(DType::I32.bytes() + ty.bytes(), 0);
                 }
                 P::SpMM { nnz, ty, p2size, .. } => {
                     let bytes_per_thread = nnz * ty.bytes() * 2usize.pow(u32::from(p2size));

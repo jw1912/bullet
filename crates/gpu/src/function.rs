@@ -29,6 +29,7 @@ use crate::{
         transforms::{CodegenPointwise, FusePointwise, LowerPointwise},
         write::tystr,
     },
+    rewrites::MatmulToFusable,
     runtime::{Blas, Device, DeviceProps, Dialect, Dim3, GemmConfig, Gpu, Kernel, Module, Stream},
 };
 
@@ -74,25 +75,7 @@ impl<G: Gpu> Function<G> {
     }
 
     pub fn new(device: Arc<Device<G>>, mut ir: TensorIR) -> Result<Self, IRTrace> {
-        let props = device.props().clone();
-        ir.transform(RewritePass(CopyToUnary))?;
-        ir.transform(RewritePass(MatmulToBroadcastMul))?;
-        ir.transform(DuplicateScalarsAndIndexing)?;
-        ir.transform(LowerPointwise(props.clone()))?;
-        ir.transform(FusePointwise(props.clone()))?;
-        ir.transform(RewritePass(ReduceToMatmul))?;
-
-        // hack around bad rocBLAS matmuls
-        if props.is_rocm() {
-            ir.transform(RewritePass(SplitK))?;
-            ir.transform(LowerPointwise(props.clone()))?;
-            ir.transform(RewritePass(ReduceToMatmul))?;
-        }
-
-        ir.transform(EliminateCommonSubExpressions)?;
-        ir.transform(LowerPointwise(props.clone()))?;
-        ir.transform(CodegenPointwise(props.clone()))?;
-        ir.transform(CodegenReduction(props.clone()))?;
+        lower(&mut ir, device.props())?;
 
         let mut maps = BTreeMap::new();
         let mut num_ptrs = 0;
@@ -292,6 +275,33 @@ impl<G: Gpu> Function<G> {
 
         Ok(SyncOnValue::new(sync, self))
     }
+}
+
+/// Lower everything in `ir` to kernels and matmuls
+pub(crate) fn lower(ir: &mut TensorIR, props: &DeviceProps) -> Result<(), IRTrace> {
+    ir.transform(RewritePass(CopyToUnary))?;
+    ir.transform(RewritePass(MatmulToBroadcastMul))?;
+
+    if props.supports_warp_sum() {
+        ir.transform(MatmulToFusable)?;
+    }
+
+    ir.transform(DuplicateScalarsAndIndexing)?;
+    ir.transform(LowerPointwise(props.clone()))?;
+    ir.transform(FusePointwise(props.clone()))?;
+    ir.transform(RewritePass(ReduceToMatmul))?;
+
+    // hack around bad rocBLAS matmuls
+    if props.is_rocm() {
+        ir.transform(RewritePass(SplitK))?;
+        ir.transform(LowerPointwise(props.clone()))?;
+        ir.transform(RewritePass(ReduceToMatmul))?;
+    }
+
+    ir.transform(EliminateCommonSubExpressions)?;
+    ir.transform(LowerPointwise(props.clone()))?;
+    ir.transform(CodegenPointwise(props.clone()))?;
+    ir.transform(CodegenReduction(props.clone()))
 }
 
 /// Separate out all `ScalarConst`s, as otherwise we end up

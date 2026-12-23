@@ -5,7 +5,7 @@ use bullet_compiler::tensor::{
 
 use crate::{
     pointwise::operations::PointwiseOp,
-    runtime::{DeviceProps, Dialect},
+    runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect},
 };
 
 pub fn tystr(dtype: DType) -> &'static str {
@@ -165,6 +165,23 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
             } else {
                 None
             }
+        }
+        PointwiseOp::WarpSumAtomicAdd(io) => {
+            assert!(props.supports_warp_sum());
+            let ty = tystr(io.buf_ty);
+            let sum = match io.p2size {
+                0 => "IN3",
+                1 => "IN3.x + IN3.y",
+                2 => "(IN3.x + IN3.y) + (IN3.z + IN3.w)",
+                3.. => return None,
+            };
+            Some(format!(
+                "\
+                {ty} UNIQ1 = {sum};
+                for (int i = 1; i < {CUDA_WARP_SIZE}; i *= 2) UNIQ1 += __shfl_xor_sync(0xffffffff, UNIQ1, i);
+                if (threadIdx.x % {CUDA_WARP_SIZE} == 0) {}",
+                dialect.atomic_add("IN1 + IN2", "UNIQ1")
+            ))
         }
         PointwiseOp::Constant { value, p2size } => {
             let ty = tystr(value.dtype());
@@ -405,6 +422,39 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                     }}",
             batch_index(rows),
             dialect.atomic_add(&format!("IN1 + j * {stride} + UNIQ2"), "IN4")
+        )),
+        PointwiseOp::GatherRows { rows, cols, ty, p2size } => {
+            let ty = tystr(ty);
+            let width = 2usize.checked_pow(p2size.into()).filter(|&width| width <= 4)?;
+            assert!(cols.is_multiple_of(width));
+
+            let read = |i| format!("IN1[UNIQ2 + {}]", i * rows);
+            let (out, value, zero) = if width == 1 {
+                (ty.to_string(), read(0), "0".to_string())
+            } else {
+                let values = (0..width).map(read).collect::<Vec<_>>().join(", ");
+                let zeros = vec!["0"; width].join(", ");
+                (
+                    format!("{ty}{width}"),
+                    dialect.make_vec(ty, width as u32, &values),
+                    dialect.make_vec(ty, width as u32, &zeros),
+                )
+            };
+
+            Some(format!(
+                "\
+                const int UNIQ1 = IN2[IN3 / {threads}];
+                const int UNIQ2 = (IN3 % {threads}) * {} + UNIQ1;
+                const {out} OUT1 = UNIQ1 >= 0 && UNIQ1 < {rows} ? {value} : {zero};",
+                width * rows,
+                threads = cols / width,
+            ))
+        }
+        PointwiseOp::GatherRowsBwd { rows, cols, .. } => Some(format!(
+            "\
+            const int UNIQ1 = IN2[IN3 / {cols}];
+            if (UNIQ1 >= 0 && UNIQ1 < {rows}) {}",
+            dialect.atomic_add(&format!("IN1 + (IN3 % {cols}) * {rows} + UNIQ1"), "IN4")
         )),
     }
 }

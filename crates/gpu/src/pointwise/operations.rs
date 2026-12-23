@@ -28,6 +28,9 @@ pub enum PointwiseOp {
     Write(MemIO),
     #[allow(unused)]
     AtomicAdd(MemIO),
+    /// Sum a value over all elements held by all threads of a warp,
+    /// then atomically add that to memory once per warp
+    WarpSumAtomicAdd(MemIO),
     Unary {
         ty: DType,
         p2size: u8,
@@ -66,11 +69,30 @@ pub enum PointwiseOp {
         offset: usize,
         ty: DType,
     },
+    GatherRows {
+        rows: usize,
+        cols: usize,
+        ty: DType,
+        p2size: u8,
+    },
+    GatherRowsBwd {
+        rows: usize,
+        cols: usize,
+        ty: DType,
+    },
 }
 
 impl PointwiseOp {
     pub fn is_unique(&self) -> bool {
-        matches!(self, Self::Buffer(_, _) | Self::AtomicAdd(_) | Self::SpMMT { .. } | Self::Write(_))
+        matches!(
+            self,
+            Self::Buffer(_, _)
+                | Self::AtomicAdd(_)
+                | Self::WarpSumAtomicAdd(_)
+                | Self::SpMMT { .. }
+                | Self::GatherRowsBwd { .. }
+                | Self::Write(_)
+        )
     }
 }
 
@@ -91,7 +113,7 @@ impl Operation<PType> for PointwiseOp {
                     PType::Variable { ty: DType::I32, p2size: 0 },
                 ]
             }
-            Self::Write(io) | Self::AtomicAdd(io) => {
+            Self::Write(io) | Self::AtomicAdd(io) | Self::WarpSumAtomicAdd(io) => {
                 vec![
                     PType::Pointer(io.buf_ty),
                     PType::Variable { ty: DType::I32, p2size: 0 },
@@ -104,10 +126,10 @@ impl Operation<PType> for PointwiseOp {
             Self::Constant { .. } | Self::Buffer { .. } | Self::ThreadId => Vec::new(),
             Self::Div | Self::Rem => vec![PType::Variable { ty: DType::I32, p2size: 0 }; 2],
             Self::Broadcast(ty, _) => vec![PType::Variable { ty, p2size: 0 }],
-            Self::SpMM { ty, .. } => {
+            Self::SpMM { ty, .. } | Self::GatherRows { ty, .. } => {
                 vec![PType::Pointer(ty), PType::Pointer(DType::I32), PType::Variable { ty: DType::I32, p2size: 0 }]
             }
-            Self::SpMMT { ty, .. } => vec![
+            Self::SpMMT { ty, .. } | Self::GatherRowsBwd { ty, .. } => vec![
                 PType::Pointer(ty),
                 PType::Pointer(DType::I32),
                 PType::Variable { ty: DType::I32, p2size: 0 },
@@ -121,7 +143,11 @@ impl Operation<PType> for PointwiseOp {
             Self::Buffer(ty, _) => vec![PType::Pointer(ty)],
             Self::Read(io) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
             Self::ConditionalRead(io, _) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
-            Self::Write(_) | Self::AtomicAdd(_) | Self::SpMMT { .. } => Vec::new(),
+            Self::Write(_)
+            | Self::AtomicAdd(_)
+            | Self::WarpSumAtomicAdd(_)
+            | Self::SpMMT { .. }
+            | Self::GatherRowsBwd { .. } => Vec::new(),
             Self::Unary { ty, p2size, op } => vec![PType::Variable { ty: op.dtype(ty).unwrap(), p2size }],
             Self::Binary { ty, p2size, .. } => vec![PType::Variable { ty, p2size }],
             Self::Power { p2size } => vec![PType::Variable { ty: DType::F32, p2size }],
@@ -129,7 +155,7 @@ impl Operation<PType> for PointwiseOp {
             Self::ThreadId => vec![PType::Variable { ty: DType::I32, p2size: 0 }],
             Self::Div | Self::Rem => vec![PType::Variable { ty: DType::I32, p2size: 0 }],
             Self::Broadcast(ty, p2size) => vec![PType::Variable { ty, p2size: p2size.get() }],
-            Self::SpMM { ty, p2size, .. } => vec![PType::Variable { ty, p2size }],
+            Self::SpMM { ty, p2size, .. } | Self::GatherRows { ty, p2size, .. } => vec![PType::Variable { ty, p2size }],
         }
     }
 }
