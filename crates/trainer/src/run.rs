@@ -130,15 +130,15 @@ pub fn measure_max_cpu_throughput(dataloader: impl DataLoader, steps: TrainingSt
 /// Train the network, queueing each step on the device before the previous one has
 /// been reported so that the device is not left idle in between.
 ///
-/// `batch_callback` is therefore called when the following step may already be queued:
-/// weights read from the optimiser may include that step, and changes to the optimiser
-/// only affect the steps after it. The last step of a superbatch is always reported
-/// before any more are queued, so none of this applies to `superbatch_callback`.
+/// `batch_callback` is therefore called when the following step may already be queued,
+/// with its learning rate decided, so it isn't given access to the optimiser. The last
+/// step of a superbatch is always reported before any more are queued, so
+/// `superbatch_callback` sees the optimiser exactly as it was after that step.
 pub fn train<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
     dataloader: impl DataLoader,
-    batch_callback: impl FnMut(&mut Optimiser<G, O>, Step, f32),
+    batch_callback: impl FnMut(Step, f32),
     superbatch_callback: impl FnMut(&mut Optimiser<G, O>, Step),
 ) -> Result<(), TrainingError<G>> {
     let mut console = logger::ConsoleObserver::new(schedule.steps, schedule.log_rate);
@@ -153,7 +153,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
     dataloader: impl DataLoader,
-    mut batch_callback: impl FnMut(&mut Optimiser<G, O>, Step, f32),
+    mut batch_callback: impl FnMut(Step, f32),
     mut superbatch_callback: impl FnMut(&mut Optimiser<G, O>, Step),
     observer: &mut (impl FnMut(&TrainingEvent) + ?Sized),
 ) -> Result<(), TrainingError<G>> {
@@ -298,7 +298,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
             grad_norm,
         });
 
-        batch_callback(optimiser, step, error);
+        batch_callback(step, error);
 
         if step.batch() == step.batches_per_superbatch() - 1 {
             let error = running_loss / steps.batches_per_superbatch as f32;
