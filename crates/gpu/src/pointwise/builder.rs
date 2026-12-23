@@ -7,7 +7,7 @@ use bullet_compiler::{
     ir::{IRError, NodeId},
     tensor::{
         DType, DValue, Size, TType,
-        operation::{CABinary, SparseMatmul, Unary},
+        operation::{CABinary, GatherRows, SparseMatmul, Unary},
     },
 };
 
@@ -152,6 +152,28 @@ impl<'a> PointwiseBuf<'a> {
     pub fn atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, val: PointwiseNode<'a>) {
         let idx = self.index(idx);
         self.builder.ir().atomic_add(self.node, idx, val.node).unwrap();
+    }
+
+    /// Atomically accumulate the sum of `val` over a warp, and over each of its
+    /// `2^p2size` elements, into `idx` - the buffer is zeroed before the kernel is
+    /// launched. Only valid on CUDA, with `idx` the same for all threads in a warp.
+    pub fn warp_sum_atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, val: PointwiseNode<'a>) {
+        let idx = self.index(idx);
+        self.builder.ir().warp_sum_atomic_add(self.node, idx, val.node).unwrap();
+    }
+
+    /// Apply `gather(self, indices)`, where `self` holds the matrix and `indices` the
+    /// row for each batch element, and this thread produces the chunk of the output
+    /// selected by its thread ID
+    pub fn gather_rows(self, indices: Self, gather: GatherRows, p2size: u8) -> PointwiseNode<'a> {
+        let node = self.builder.add(|ir| ir.gather_rows(self.node, indices.node, p2size, gather));
+        PointwiseNode { builder: self.builder, node }
+    }
+
+    /// Backwards pass of [`PointwiseBuf::gather_rows`], accumulating into `self` -
+    /// which is therefore zeroed before the kernel is launched
+    pub fn gather_rows_bwd(self, indices: Self, values: PointwiseNode<'a>, gather: GatherRows) {
+        self.builder.ir().gather_rows_bwd(self.node, indices.node, values.node, gather).unwrap();
     }
 
     /// Apply `matmul(self, indices)`, where `self` holds the weights and `indices`

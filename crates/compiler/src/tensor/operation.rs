@@ -10,6 +10,7 @@ use std::{any::Any, collections::BTreeSet, fmt::Debug, rc::Rc};
 pub use constant::{Constant, ScalarConstant};
 pub use index::{
     broadcast::BroadcastAcrossDimension,
+    gather::{GatherRows, GatherRowsBwd},
     pad::PadAcrossDimension,
     select::{Select, SelectPad},
     slice::SliceAcrossDimension,

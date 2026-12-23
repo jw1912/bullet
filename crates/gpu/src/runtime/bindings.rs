@@ -24,6 +24,9 @@ pub struct GemmConfig {
     pub beta: f32,
 }
 
+/// Every CUDA device has 32 threads per warp
+pub const CUDA_WARP_SIZE: usize = 32;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceProps {
     pub(super) name: String,
@@ -84,6 +87,11 @@ impl DeviceProps {
 
     pub fn is_rocm(&self) -> bool {
         self.is_rocm
+    }
+
+    /// Whether kernels can sum over a warp of [`CUDA_WARP_SIZE`] threads
+    pub fn supports_warp_sum(&self) -> bool {
+        self.dialect == Dialect::CudaHip && !self.is_rocm && self.warp_size.map(usize::from) == Some(CUDA_WARP_SIZE)
     }
 }
 
