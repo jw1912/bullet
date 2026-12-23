@@ -44,7 +44,7 @@ impl<T: Default> Default for WeightClippingParams<T> {
 pub struct WeightClipping<G: Gpu, S: OptimiserState<G>> {
     inner: S,
     placement: Placement,
-    op: CompiledKernel<G>,
+    op: Arc<CompiledKernel<G>>,
     device: Arc<Device<G>>,
     size: usize,
 }
@@ -62,22 +62,22 @@ impl<G: Gpu, S: OptimiserState<G>> OptimiserState<G> for WeightClipping<G, S> {
         })
     }
 
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         let mut blocks = OptimiserUpdateSync::default();
 
         if self.placement == Placement::Before {
-            blocks.push_kernel(self.op.execute(stream.clone(), Vec::new(), vec![weights.clone()])?);
-            blocks.extend_by(self.inner.update(stream, weights, grads, gradient_factor, learning_rate)?);
+            blocks.push(self.op.execute(stream.clone(), Vec::new(), vec![weights.clone()])?)?;
+            blocks.extend_by(self.inner.update(stream, weights, grads, gradient_factor, learning_rate)?)?;
         } else {
-            blocks.extend_by(self.inner.update(stream, weights.clone(), grads, gradient_factor, learning_rate)?);
-            blocks.push_kernel(self.op.execute(stream.clone(), Vec::new(), vec![weights])?);
+            blocks.extend_by(self.inner.update(stream, weights.clone(), grads, gradient_factor, learning_rate)?)?;
+            blocks.push(self.op.execute(stream.clone(), Vec::new(), vec![weights])?)?;
         }
 
         Ok(blocks)

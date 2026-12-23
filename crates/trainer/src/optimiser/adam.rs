@@ -73,7 +73,7 @@ impl AdamWParams {
 pub struct AdamW<G: Gpu> {
     momentum: Arc<Buffer<G>>,
     velocity: Arc<Buffer<G>>,
-    op: CompiledKernel<G>,
+    op: Arc<CompiledKernel<G>>,
 }
 
 impl<G: Gpu> AdamW<G> {
@@ -106,21 +106,21 @@ impl<G: Gpu> OptimiserState<G> for AdamW<G> {
         })
     }
 
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         let mut sync = OptimiserUpdateSync::default();
 
-        sync.push_kernel(self.op.execute(
+        sync.push(self.op.execute(
             stream.clone(),
             vec![gradient_factor, learning_rate, grads],
             vec![weights, self.momentum.clone(), self.velocity.clone()],
-        )?);
+        )?)?;
 
         Ok(sync)
     }

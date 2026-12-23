@@ -58,10 +58,10 @@ impl KernelSrc {
         Self { inputs, outputs, name, source, arg_order, requires_zero, gdim, bdim, smem }
     }
 
-    pub fn compile<G: Gpu>(&self, device: Arc<Device<G>>) -> Result<CompiledKernel<G>, G::Error> {
+    pub fn compile<G: Gpu>(&self, device: Arc<Device<G>>) -> Result<Arc<CompiledKernel<G>>, G::Error> {
         let kernel = Module::new(device, &self.source)?.get_kernel(&self.name)?;
 
-        Ok(CompiledKernel {
+        Ok(Arc::new(CompiledKernel {
             inputs: self.inputs.clone(),
             outputs: self.outputs.clone(),
             kernel,
@@ -70,7 +70,7 @@ impl KernelSrc {
             gdim: self.gdim,
             bdim: self.bdim,
             smem: self.smem,
-        })
+        }))
     }
 }
 
@@ -135,12 +135,14 @@ impl<G: Gpu> CompiledKernel<G> {
         Self { inputs, outputs, kernel, arg_order, requires_zero, gdim, bdim, smem }
     }
 
+    /// Queue this kernel on the given stream, with the returned
+    /// guard keeping both the buffers and the kernel itself alive
     pub fn execute(
-        &self,
+        self: &Arc<Self>,
         stream: Arc<Stream<G>>,
         inputs: Vec<Arc<Buffer<G>>>,
         outputs: Vec<Arc<Buffer<G>>>,
-    ) -> Result<SyncOnValue<G, &Self>, G::Error> {
+    ) -> Result<SyncOnValue<G, Arc<Self>>, G::Error> {
         let mut sync = SyncOnDrop::new(stream.clone());
 
         let inputs =
@@ -186,7 +188,7 @@ impl<G: Gpu> CompiledKernel<G> {
             sync.attach(o)?;
         }
 
-        Ok(SyncOnValue::new(sync, self))
+        Ok(SyncOnValue::new(sync, self.clone()))
     }
 }
 
