@@ -30,6 +30,7 @@ pub struct DeviceProps {
     pub(super) warp_size: Option<u8>,
     pub(super) stream_mem_alloc: bool,
     pub(super) vec_atomics: bool,
+    pub(super) graphs: bool,
     pub(super) arch: Option<String>,
     pub(super) dialect: Dialect,
     pub(super) is_rocm: bool,
@@ -45,6 +46,7 @@ impl DeviceProps {
             warp_size,
             stream_mem_alloc: false,
             vec_atomics: false,
+            graphs: false,
             arch: None,
             dialect,
             is_rocm,
@@ -65,6 +67,11 @@ impl DeviceProps {
 
     pub fn vec_atomics(&self) -> bool {
         self.vec_atomics
+    }
+
+    /// Whether work can be captured from a stream, see [`Graph`](crate::graph::Graph)
+    pub fn supports_graphs(&self) -> bool {
+        self.graphs
     }
 
     pub fn arch(&self) -> Option<&str> {
@@ -90,6 +97,7 @@ pub trait GpuBindings: 'static {
     type Ctx: Copy;
     type Stream: Copy;
     type Event: Copy;
+    type Graph: Copy;
     type BlasHandle: Copy;
     type Kernel: Copy;
     type Module: Copy;
@@ -188,6 +196,24 @@ pub trait GpuBindings: 'static {
     unsafe fn event_sync(event: Self::Event) -> Result<(), Self::Err>;
 
     unsafe fn stream_wait_event(stream: Self::Stream, event: Self::Event) -> Result<(), Self::Err>;
+
+    /// Record work queued on `stream` rather than running it, until `stream_end_capture`
+    unsafe fn stream_begin_capture(_stream: Self::Stream) -> Result<(), Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
+
+    /// Must take `stream` out of capture mode even when returning an error
+    unsafe fn stream_end_capture(_stream: Self::Stream) -> Result<Self::Graph, Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
+
+    unsafe fn graph_launch(_graph: Self::Graph, _stream: Self::Stream) -> Result<(), Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
+
+    unsafe fn graph_destroy(_graph: Self::Graph) -> Result<(), Self::Err> {
+        Err("Graphs not supported!".to_string().into())
+    }
 
     unsafe fn kernel_load(func: Self::Kernel) -> Result<(), Self::Err>;
 

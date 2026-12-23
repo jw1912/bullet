@@ -13,6 +13,9 @@ use bullet_compiler::tensor::{DType, TValue, bf16, f16};
 
 use crate::runtime::{Device, Event, Gpu, Stream};
 
+/// Anything that needs to outlive work queued on a stream
+pub(crate) type KeptAlive = Vec<Box<dyn Any>>;
+
 /// Keeps buffer ownership alive on a given stream until
 /// dropped, at which point it syncs the stream
 ///
@@ -22,8 +25,10 @@ use crate::runtime::{Device, Event, Gpu, Stream};
 pub struct SyncOnDrop<G: Gpu> {
     stream: Arc<Stream<G>>,
     guards: Vec<BufferGuard<G>>,
-    values: Vec<Box<dyn Any>>,
+    values: KeptAlive,
     checkpoint: Option<Event<G>>,
+    /// Whether this only covers work that is being captured, so not actually queued
+    captured: bool,
     synced: bool,
 }
 
@@ -37,7 +42,8 @@ impl<G: Gpu> Drop for SyncOnDrop<G> {
 
 impl<G: Gpu> SyncOnDrop<G> {
     pub fn new(stream: Arc<Stream<G>>) -> Self {
-        Self { stream, guards: Vec::new(), values: Vec::new(), checkpoint: None, synced: false }
+        let captured = stream.is_capturing();
+        Self { stream, guards: Vec::new(), values: Vec::new(), checkpoint: None, captured, synced: false }
     }
 
     pub fn sync(mut self) -> Result<(), G::Error> {
@@ -47,6 +53,10 @@ impl<G: Gpu> SyncOnDrop<G> {
     }
 
     fn wait(&self) -> Result<(), G::Error> {
+        if self.captured && self.stream.is_capturing() {
+            return Ok(());
+        }
+
         match &self.checkpoint {
             Some(event) => event.sync(),
             None => self.stream.sync(),
@@ -76,6 +86,7 @@ impl<G: Gpu> SyncOnDrop<G> {
         let SyncOnValue { mut sync, value } = other;
 
         self.checkpoint = None;
+        self.captured &= sync.captured;
         self.guards.append(&mut sync.guards);
         self.values.append(&mut sync.values);
         self.values.push(Box::new(value));
@@ -84,6 +95,16 @@ impl<G: Gpu> SyncOnDrop<G> {
         sync.synced = true;
 
         Ok(())
+    }
+
+    /// Take everything this is keeping alive, for work which was only captured
+    pub(crate) fn into_captured(mut self) -> (Vec<Arc<Buffer<G>>>, KeptAlive) {
+        self.synced = true;
+        (self.guards.iter().map(|guard| guard.0.clone()).collect(), std::mem::take(&mut self.values))
+    }
+
+    pub(crate) fn keep_alive(&mut self, value: impl Any) {
+        self.values.push(Box::new(value));
     }
 
     pub fn stream(&self) -> Arc<Stream<G>> {
@@ -122,6 +143,10 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     pub fn value(self) -> Result<T, G::Error> {
         self.sync.sync()?;
         Ok(self.value)
+    }
+
+    pub(crate) fn into_parts(self) -> (SyncOnDrop<G>, T) {
+        (self.sync, self.value)
     }
 
     /// See `SyncOnDrop::checkpoint`
@@ -243,6 +268,7 @@ impl<G: Gpu> Buffer<G> {
 
     unsafe fn acquire_unchecked(self: &Arc<Self>, stream: Arc<Stream<G>>) -> Result<BufferGuard<G>, G::Error> {
         let mut owner = self.owner.lock().unwrap();
+        let acquiring = stream.clone();
 
         if let Some((owning, count)) = owner.as_mut() {
             if owning.as_ref() == stream.as_ref() {
@@ -255,6 +281,7 @@ impl<G: Gpu> Buffer<G> {
         }
 
         drop(owner);
+        acquiring.note_acquired();
 
         Ok(BufferGuard(self.clone()))
     }

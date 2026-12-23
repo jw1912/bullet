@@ -16,7 +16,7 @@ use std::{
     ffi::{CString, c_void},
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -225,6 +225,8 @@ pub struct Stream<G: Gpu> {
     id: usize,
     inner: G::Stream,
     device: Arc<Device<G>>,
+    /// Number of buffers acquired so far by the current capture, if there is one
+    capture: Mutex<Option<usize>>,
 }
 
 impl<G: Gpu> Drop for Stream<G> {
@@ -256,18 +258,20 @@ impl<G: Gpu> Stream<G> {
 
         static ID: AtomicUsize = AtomicUsize::new(0);
 
-        Ok(Arc::new(Self { id: ID.fetch_add(1, Ordering::SeqCst), inner, device }))
+        Ok(Arc::new(Self { id: ID.fetch_add(1, Ordering::SeqCst), inner, device, capture: Mutex::new(None) }))
     }
 
     /// Block the host thread until all queued operations on this
     /// stream have completed
     pub fn sync(&self) -> Result<(), G::Error> {
+        self.check_not_capturing("sync")?;
         self.device.set()?;
         unsafe { G::stream_sync(self.inner) }
     }
 
     /// Queue allocating `bytes` amount of memory on this stream
     pub fn malloc(&self, bytes: usize) -> Result<G::DevicePtr, G::Error> {
+        self.check_not_capturing("allocate on")?;
         if !self.device.props.stream_mem_alloc {
             return Err("Stream-Ordered Memory Allocator not supported!".to_string().into());
         }
@@ -282,6 +286,7 @@ impl<G: Gpu> Stream<G> {
     ///
     /// User must ensure `ptr` is pointing to a valid device allocation
     pub unsafe fn free(&self, ptr: G::DevicePtr) -> Result<(), G::Error> {
+        self.check_not_capturing("free on")?;
         if !self.device.props.stream_mem_alloc {
             return Err("Stream-Ordered Memory Allocator not supported!".to_string().into());
         }
@@ -317,6 +322,7 @@ impl<G: Gpu> Stream<G> {
     /// User must ensure that `src` and `dst` remain valid until the
     /// copy has been ensured to have completed via a stream sync
     pub unsafe fn memcpy_h2d(&self, src: *const c_void, dst: G::DevicePtr, bytes: usize) -> Result<(), G::Error> {
+        self.check_not_capturing("copy from the host on")?;
         self.device.set()?;
         unsafe { G::stream_memcpy_h2d(self.inner, dst, src, bytes) }
     }
@@ -333,17 +339,20 @@ impl<G: Gpu> Stream<G> {
     /// User must ensure that `src` and `dst` remain valid until the
     /// copy has been ensured to have completed via a stream sync
     pub unsafe fn memcpy_d2h(&self, src: G::DevicePtr, dst: *mut c_void, bytes: usize) -> Result<(), G::Error> {
+        self.check_not_capturing("copy to the host on")?;
         self.device.set()?;
         unsafe { G::stream_memcpy_d2h(self.inner, dst, src, bytes) }
     }
 
     pub fn record(&self, event: &Event<G>) -> Result<(), G::Error> {
+        self.check_not_capturing("record an event on")?;
         self.device.check_same(&event.device, "event")?;
         self.device.set()?;
         unsafe { G::event_record(event.inner, self.inner) }
     }
 
     pub fn wait(&self, event: &Event<G>) -> Result<(), G::Error> {
+        self.check_not_capturing("wait for an event on")?;
         self.device.set()?;
         unsafe { G::stream_wait_event(self.inner, event.inner) }
     }
@@ -399,6 +408,72 @@ impl<G: Gpu> Stream<G> {
                 bytes,
             )
         }
+    }
+
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.capture.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn note_acquired(&self) {
+        if let Some(acquired) = self.capture.lock().unwrap().as_mut() {
+            *acquired += 1;
+        }
+    }
+
+    fn check_not_capturing(&self, what: &str) -> Result<(), G::Error> {
+        if self.is_capturing() {
+            return Err(format!("Attempted to {what} a stream that is being captured!").into());
+        }
+
+        Ok(())
+    }
+
+    /// Record work queued on this stream instead of running it, until `end_capture`
+    pub(crate) fn begin_capture(&self) -> Result<(), G::Error> {
+        self.check_not_capturing("capture")?;
+
+        if !self.device.props.graphs {
+            return Err("Graphs not supported!".to_string().into());
+        }
+
+        self.device.set()?;
+        unsafe { G::stream_begin_capture(self.inner)? };
+        *self.capture.lock().unwrap() = Some(0);
+
+        Ok(())
+    }
+
+    /// Get the captured work, and the number of buffers that were acquired for it
+    pub(crate) fn end_capture(&self) -> Result<(CapturedWork<G>, usize), G::Error> {
+        let acquired = self.capture.lock().unwrap().take().ok_or_else(|| "Not being captured!".to_string())?;
+        self.device.set()?;
+        let inner = unsafe { G::stream_end_capture(self.inner)? };
+
+        Ok((CapturedWork { inner, device: self.device.clone() }, acquired))
+    }
+
+    /// ### Safety
+    ///
+    /// Everything used by the captured work must remain valid until it has been
+    /// ensured to have completed via a stream sync, as must `work` itself
+    pub(crate) unsafe fn launch_captured(&self, work: &CapturedWork<G>) -> Result<(), G::Error> {
+        self.check_not_capturing("launch a graph on")?;
+        self.device.check_same(&work.device, "graph")?;
+        self.device.set()?;
+        unsafe { G::graph_launch(work.inner, self.inner) }
+    }
+}
+
+/// Raw handle for work captured from a stream
+pub(crate) struct CapturedWork<G: Gpu> {
+    inner: G::Graph,
+    device: Arc<Device<G>>,
+}
+
+impl<G: Gpu> Drop for CapturedWork<G> {
+    fn drop(&mut self) {
+        let _ = self.device.set();
+        let _ = unsafe { G::graph_destroy(self.inner) };
     }
 }
 

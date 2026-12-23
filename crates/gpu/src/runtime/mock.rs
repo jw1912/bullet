@@ -1,6 +1,6 @@
 use std::{
     alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error},
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     ffi::{CStr, c_char, c_int, c_uint, c_void},
     sync::{
@@ -28,8 +28,10 @@ const NO_PEER_DEVICE: c_int = 3;
 
 thread_local! {
     static CURRENT: Cell<Option<c_int>> = const { Cell::new(None) };
+    static CAPTURE: RefCell<Option<(MockStream, Vec<MockOp>)>> = const { RefCell::new(None) };
 }
 
+static NEXT_STREAM: AtomicUsize = AtomicUsize::new(0);
 static NEXT_EVENT: AtomicUsize = AtomicUsize::new(0);
 static RECORDED: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 
@@ -42,6 +44,7 @@ pub struct MockPtr {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MockStream {
+    id: usize,
     device: c_int,
 }
 
@@ -49,6 +52,35 @@ pub struct MockStream {
 pub struct MockEvent {
     id: usize,
     device: c_int,
+}
+
+/// Work which can be captured into a graph
+#[derive(Clone, Copy)]
+pub enum MockOp {
+    Memset { ptr: MockPtr, bytes: usize, value: u8 },
+    Copy { dst: MockPtr, dst_offset: usize, src: MockPtr, src_offset: usize, bytes: usize },
+}
+
+impl MockOp {
+    fn run(self) -> MockResult {
+        match self {
+            Self::Memset { ptr, bytes, value } => unsafe { MockGpu::context_memset(ptr, bytes, value) },
+            Self::Copy { dst, dst_offset, src, src_offset, bytes } => copy(dst, dst_offset, src, src_offset, bytes),
+        }
+    }
+
+    /// Run on `stream`, or just record this if it is being captured
+    fn queue(self, stream: MockStream) -> MockResult {
+        let captured = CAPTURE.with_borrow_mut(|capture| match capture {
+            Some((captured, ops)) if *captured == stream => {
+                ops.push(self);
+                true
+            }
+            _ => false,
+        });
+
+        if captured { Ok(()) } else { self.run() }
+    }
 }
 
 fn current() -> Result<c_int, String> {
@@ -100,6 +132,7 @@ impl GpuBindings for MockGpu {
     type Ctx = c_int;
     type Stream = MockStream;
     type Event = MockEvent;
+    type Graph = *mut Vec<MockOp>;
     type BlasHandle = ();
     type Kernel = ();
     type Module = ();
@@ -126,6 +159,7 @@ impl GpuBindings for MockGpu {
             warp_size: Some(32),
             stream_mem_alloc: false,
             vec_atomics: false,
+            graphs: true,
             arch: None,
             dialect: Dialect::CudaHip,
             is_rocm: false,
@@ -226,7 +260,7 @@ impl GpuBindings for MockGpu {
     }
 
     unsafe fn stream_create() -> Result<MockStream, String> {
-        Ok(MockStream { device: current()? })
+        Ok(MockStream { id: NEXT_STREAM.fetch_add(1, Ordering::SeqCst), device: current()? })
     }
 
     unsafe fn stream_destroy(stream: MockStream) -> MockResult {
@@ -250,7 +284,7 @@ impl GpuBindings for MockGpu {
 
     unsafe fn stream_memset(stream: MockStream, dev_ptr: MockPtr, bytes: usize, value: u8) -> MockResult {
         on_current(stream.device)?;
-        unsafe { Self::context_memset(dev_ptr, bytes, value) }
+        MockOp::Memset { ptr: dev_ptr, bytes, value }.queue(stream)
     }
 
     unsafe fn stream_memcpy_d2h(stream: MockStream, dst: *mut c_void, src: MockPtr, bytes: usize) -> MockResult {
@@ -274,7 +308,7 @@ impl GpuBindings for MockGpu {
         on_current(stream.device)?;
         on_current(dst.device)?;
         on_current(src.device)?;
-        copy(dst, dst_offset, src, src_offset, bytes)
+        MockOp::Copy { dst, dst_offset, src, src_offset, bytes }.queue(stream)
     }
 
     unsafe fn stream_memcpy_peer(
@@ -334,6 +368,29 @@ impl GpuBindings for MockGpu {
             return Err("Waited on an event that was never recorded!".to_string());
         }
 
+        Ok(())
+    }
+
+    unsafe fn stream_begin_capture(stream: MockStream) -> MockResult {
+        on_current(stream.device)?;
+        CAPTURE.set(Some((stream, Vec::new())));
+        Ok(())
+    }
+
+    unsafe fn stream_end_capture(stream: MockStream) -> Result<*mut Vec<MockOp>, String> {
+        match CAPTURE.take() {
+            Some((captured, ops)) if captured == stream => Ok(Box::into_raw(Box::new(ops))),
+            _ => Err("Stream is not being captured!".to_string()),
+        }
+    }
+
+    unsafe fn graph_launch(graph: *mut Vec<MockOp>, stream: MockStream) -> MockResult {
+        on_current(stream.device)?;
+        unsafe { &*graph }.iter().try_for_each(|op| op.run())
+    }
+
+    unsafe fn graph_destroy(graph: *mut Vec<MockOp>) -> MockResult {
+        drop(unsafe { Box::from_raw(graph) });
         Ok(())
     }
 

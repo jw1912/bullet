@@ -40,6 +40,7 @@ impl GpuBindings for ROCm {
     type Ctx = c_int;
     type Stream = hipStream;
     type Event = hipEvent;
+    type Graph = ();
     type BlasHandle = hipblasHandle;
     type Kernel = hipFunction;
     type Module = hipModule;
@@ -67,6 +68,7 @@ impl GpuBindings for ROCm {
             warp_size: (warp_size % 32 == 0).then_some(warp_size as u8),
             stream_mem_alloc: false,
             vec_atomics: false,
+            graphs: false,
             arch: None,
             dialect: Dialect::CudaHip,
             is_rocm: true,
