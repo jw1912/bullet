@@ -103,7 +103,7 @@ impl<G: Gpu> HostPool<G> {
         Ok(value)
     }
 
-    fn give(&self, value: PinnedBuffer<G>) {
+    pub(super) fn give(&self, value: PinnedBuffer<G>) {
         self.free.lock().unwrap().entry((value.dtype(), value.capacity())).or_default().push(value);
     }
 }
