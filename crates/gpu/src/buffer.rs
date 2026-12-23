@@ -1,40 +1,110 @@
 //! Simple GPU buffer, managed by a guard and a stream-syncing wrapper
 
 use std::{
+    any::Any,
+    borrow::Borrow,
     ffi::c_void,
+    marker::PhantomData,
     ops::Deref,
     sync::{Arc, Mutex},
 };
 
 use bullet_compiler::tensor::{DType, TValue, bf16, f16};
 
-use crate::runtime::{Device, Gpu, Stream};
+use crate::runtime::{Device, Event, Gpu, Stream};
+
+/// Anything that needs to outlive work queued on a stream
+pub(crate) type KeptAlive = Vec<Box<dyn Any>>;
 
 /// Keeps buffer ownership alive on a given stream until
 /// dropped, at which point it syncs the stream
+///
+/// By default this waits for everything on the stream, use
+/// `checkpoint` to allow for more work to be queued behind
+/// this without also having to wait for that
 pub struct SyncOnDrop<G: Gpu> {
     stream: Arc<Stream<G>>,
     guards: Vec<BufferGuard<G>>,
+    values: KeptAlive,
+    checkpoint: Option<Event<G>>,
+    /// Whether this only covers work that is being captured, so not actually queued
+    captured: bool,
     synced: bool,
 }
 
 impl<G: Gpu> Drop for SyncOnDrop<G> {
     fn drop(&mut self) {
         if !self.synced {
-            self.stream.sync().unwrap();
+            self.wait().unwrap();
         }
     }
 }
 
 impl<G: Gpu> SyncOnDrop<G> {
     pub fn new(stream: Arc<Stream<G>>) -> Self {
-        Self { stream, guards: Vec::new(), synced: false }
+        let captured = stream.is_capturing();
+        Self { stream, guards: Vec::new(), values: Vec::new(), checkpoint: None, captured, synced: false }
     }
 
     pub fn sync(mut self) -> Result<(), G::Error> {
-        self.stream.sync()?;
+        self.wait()?;
         self.synced = true;
         Ok(())
+    }
+
+    fn wait(&self) -> Result<(), G::Error> {
+        if self.captured && self.stream.is_capturing() {
+            return Ok(());
+        }
+
+        match &self.checkpoint {
+            Some(event) => event.sync(),
+            None => self.stream.sync(),
+        }
+    }
+
+    /// Mark the current end of the stream as the point this needs to
+    /// wait for, rather than waiting for whatever has been queued by
+    /// the time it is synced
+    ///
+    /// All work using the attached buffers has already been queued, so
+    /// is always covered. Attaching anything else clears the checkpoint.
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        let event = Event::new(self.stream.device())?;
+        self.stream.record(&event)?;
+        self.checkpoint = Some(event);
+        Ok(())
+    }
+
+    /// Take over the buffers and value of another guard on the same
+    /// stream, so that they can all be synced at once
+    pub fn absorb<T: 'static>(&mut self, other: SyncOnValue<G, T>) -> Result<(), G::Error> {
+        if other.sync.stream != self.stream {
+            return Err("Guard is for a different stream!".to_string().into());
+        }
+
+        let SyncOnValue { mut sync, value } = other;
+
+        self.checkpoint = None;
+        self.captured &= sync.captured;
+        self.guards.append(&mut sync.guards);
+        self.values.append(&mut sync.values);
+        self.values.push(Box::new(value));
+
+        // everything it was protecting is now protected by `self`
+        sync.synced = true;
+
+        Ok(())
+    }
+
+    /// Take everything this is keeping alive, for work which was only captured
+    pub(crate) fn into_captured(mut self) -> (Vec<Arc<Buffer<G>>>, KeptAlive) {
+        self.synced = true;
+        (self.guards.iter().map(|guard| guard.0.clone()).collect(), std::mem::take(&mut self.values))
+    }
+
+    pub(crate) fn keep_alive(&mut self, value: impl Any) {
+        self.values.push(Box::new(value));
     }
 
     pub fn stream(&self) -> Arc<Stream<G>> {
@@ -50,6 +120,7 @@ impl<G: Gpu> SyncOnDrop<G> {
             return Err("Guard is owned by a different stream!".to_string().into());
         }
 
+        self.checkpoint = None;
         self.guards.push(guard);
 
         Ok(())
@@ -72,6 +143,15 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     pub fn value(self) -> Result<T, G::Error> {
         self.sync.sync()?;
         Ok(self.value)
+    }
+
+    pub(crate) fn into_parts(self) -> (SyncOnDrop<G>, T) {
+        (self.sync, self.value)
+    }
+
+    /// See `SyncOnDrop::checkpoint`
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        self.sync.checkpoint()
     }
 
     /// Get a reference to the stored value
@@ -104,6 +184,7 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     }
 
     pub fn attach_guard(&mut self, guard: BufferGuard<G>) {
+        self.sync.checkpoint = None;
         self.sync.guards.push(guard);
     }
 
@@ -187,6 +268,7 @@ impl<G: Gpu> Buffer<G> {
 
     unsafe fn acquire_unchecked(self: &Arc<Self>, stream: Arc<Stream<G>>) -> Result<BufferGuard<G>, G::Error> {
         let mut owner = self.owner.lock().unwrap();
+        let acquiring = stream.clone();
 
         if let Some((owning, count)) = owner.as_mut() {
             if owning.as_ref() == stream.as_ref() {
@@ -199,6 +281,7 @@ impl<G: Gpu> Buffer<G> {
         }
 
         drop(owner);
+        acquiring.note_acquired();
 
         Ok(BufferGuard(self.clone()))
     }
@@ -216,6 +299,39 @@ impl<G: Gpu> Buffer<G> {
         sync.attach(guard)?;
 
         Ok(SyncOnValue::new(sync, value))
+    }
+
+    /// Queue a copy into pinned host memory on the given stream, which unlike
+    /// `to_host_async` does not block the host until the stream reaches the copy
+    pub fn to_pinned_async(
+        self: &Arc<Self>,
+        stream: &Arc<Stream<G>>,
+        value: PinnedBuffer<G>,
+    ) -> Result<SyncOnValue<G, PinnedBuffer<G>>, G::Error> {
+        self.check_matches(value.dtype(), value.size())?;
+
+        let guard = self.acquire(stream.clone())?;
+
+        unsafe {
+            stream.memcpy_d2h(guard.ptr(), value.ptr, guard.bytes())?;
+        }
+
+        let mut sync = SyncOnDrop::new(stream.clone());
+        sync.attach(guard)?;
+
+        Ok(SyncOnValue::new(sync, value))
+    }
+
+    fn check_matches(&self, dtype: DType, size: usize) -> Result<(), G::Error> {
+        if self.size() != size {
+            return Err(format!("Mismatched sizes: {} != {size}", self.size()).into());
+        }
+
+        if self.dtype() != dtype {
+            return Err(format!("Mismatched DType: {:?} != {dtype:?}", self.dtype()).into());
+        }
+
+        Ok(())
     }
 
     /// Copy buffer to host
@@ -285,24 +401,21 @@ impl<G: Gpu> Buffer<G> {
 
     /// Queue a copy from pinned host values on the given stream, which
     /// can overlap with other work queued on the device
-    pub fn copy_from_pinned_async<'a>(
+    ///
+    /// The host values may be either borrowed or (shared) owned
+    pub fn copy_from_pinned_async<V: Borrow<PinnedBuffer<G>>>(
         self: &Arc<Self>,
         stream: &Arc<Stream<G>>,
-        value: &'a PinnedBuffer<G>,
-    ) -> Result<SyncOnValue<G, &'a PinnedBuffer<G>>, G::Error> {
-        if self.size() != value.size() {
-            return Err(format!("Mismatched sizes: {} != {}", self.size(), value.size()).into());
-        }
-
-        if self.dtype() != value.dtype() {
-            return Err(format!("Mismatched DType: {:?} != {:?}", self.dtype(), value.dtype()).into());
-        }
+        value: V,
+    ) -> Result<SyncOnValue<G, V>, G::Error> {
+        let pinned: &PinnedBuffer<G> = value.borrow();
+        self.check_matches(pinned.dtype(), pinned.size())?;
 
         unsafe {
             let mut sync = SyncOnDrop::new(stream.clone());
             let guard = self.clone().acquire(stream.clone())?;
 
-            stream.memcpy_h2d(value.ptr(), guard.ptr(), guard.bytes())?;
+            stream.memcpy_h2d(pinned.ptr(), guard.ptr(), guard.bytes())?;
 
             sync.attach(guard)?;
             Ok(SyncOnValue::new(sync, value))
@@ -507,6 +620,48 @@ impl<G: Gpu> PinnedBuffer<G> {
     }
 }
 
+/// Single value on the device that is regularly updated from the host
+///
+/// Each write goes through pinned memory that no queued copy is still
+/// reading from, so writes never have to wait for previous ones
+pub struct DeviceScalar<G: Gpu, T> {
+    buffer: Arc<Buffer<G>>,
+    staging: Vec<Arc<PinnedBuffer<G>>>,
+    phantom: PhantomData<T>,
+}
+
+impl<G: Gpu, T: PinnedElement> DeviceScalar<G, T> {
+    pub fn zeroed(device: &Arc<Device<G>>) -> Result<Self, G::Error> {
+        Ok(Self { buffer: Buffer::zeroed(device, T::DTYPE, 1)?, staging: Vec::new(), phantom: PhantomData })
+    }
+
+    pub fn buffer(&self) -> &Arc<Buffer<G>> {
+        &self.buffer
+    }
+
+    /// Queue setting the value on the given stream
+    pub fn write_async(
+        &mut self,
+        stream: &Arc<Stream<G>>,
+        value: T,
+    ) -> Result<SyncOnValue<G, Arc<PinnedBuffer<G>>>, G::Error> {
+        // copies share ownership of their source until synced, so
+        // anything that is uniquely owned is free to be reused
+        let idx = match self.staging.iter_mut().position(|buf| Arc::get_mut(buf).is_some()) {
+            Some(idx) => idx,
+            None => {
+                self.staging.push(Arc::new(PinnedBuffer::zeroed(&self.buffer.device, T::DTYPE, 1)?));
+                self.staging.len() - 1
+            }
+        };
+
+        let staging = &mut self.staging[idx];
+        Arc::get_mut(staging).unwrap().as_mut_slice().unwrap()[0] = value;
+
+        self.buffer.copy_from_pinned_async(stream, staging.clone())
+    }
+}
+
 pub struct BufferGuard<G: Gpu>(Arc<Buffer<G>>);
 
 impl<G: Gpu> Deref for BufferGuard<G> {
@@ -534,6 +689,84 @@ impl<G: Gpu> Drop for BufferGuard<G> {
 impl<G: Gpu> BufferGuard<G> {
     pub fn ptr(&self) -> G::DevicePtr {
         self.0.ptr
+    }
+}
+
+#[cfg(test)]
+mod mock_tests {
+    use crate::runtime::mock::MockGpu;
+
+    use super::*;
+
+    #[test]
+    fn scalar_staging_is_not_reused_in_flight() -> Result<(), String> {
+        let device = Device::<MockGpu>::new(0)?;
+        let stream = device.new_stream()?;
+        let mut scalar = DeviceScalar::<_, f32>::zeroed(&device)?;
+
+        let a = scalar.write_async(&stream, 1.0)?;
+        let b = scalar.write_async(&stream, 2.0)?;
+        assert_eq!(scalar.staging.len(), 2);
+        assert_eq!(a.value()?.to_host(), TValue::F32(vec![1.0]));
+
+        // the first is free again, but the second is not
+        let c = scalar.write_async(&stream, 3.0)?;
+        assert_eq!(scalar.staging.len(), 2);
+        assert_eq!(b.value()?.to_host(), TValue::F32(vec![2.0]));
+        c.value()?;
+
+        assert_eq!(scalar.buffer().to_host()?, TValue::F32(vec![3.0]));
+
+        Ok(())
+    }
+
+    #[test]
+    fn absorbed_guards_stay_owned_until_synced() -> Result<(), String> {
+        let device = Device::<MockGpu>::new(0)?;
+        let stream = device.new_stream()?;
+        let other = device.new_stream()?;
+
+        let pinned = Arc::new(PinnedBuffer::from_host(&device, &TValue::F32(vec![1.0]))?);
+        let buf = Buffer::zeroed(&device, DType::F32, 1)?;
+
+        let mut sync = SyncOnDrop::new(stream.clone());
+        sync.absorb(buf.copy_from_pinned_async(&stream, pinned.clone())?)?;
+        sync.checkpoint()?;
+
+        assert_eq!(Arc::strong_count(&pinned), 2);
+        assert!(buf.acquire(other.clone()).is_err());
+
+        // a later step on the same stream is independent of the first
+        let mut later = buf.to_pinned_async(&stream, PinnedBuffer::zeroed(&device, DType::F32, 1)?)?;
+        later.checkpoint()?;
+
+        sync.sync()?;
+        assert_eq!(Arc::strong_count(&pinned), 1);
+        assert!(buf.acquire(other.clone()).is_err());
+
+        assert_eq!(later.value()?.to_host(), TValue::F32(vec![1.0]));
+        assert!(buf.acquire(other.clone()).is_ok());
+
+        let copy = buf.copy_from_pinned_async(&other, pinned.clone())?;
+        assert!(SyncOnDrop::new(stream).absorb(copy).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn attaching_clears_checkpoint() -> Result<(), String> {
+        let device = Device::<MockGpu>::new(0)?;
+        let stream = device.new_stream()?;
+        let buf = Buffer::zeroed(&device, DType::F32, 1)?;
+
+        let mut sync = SyncOnDrop::new(stream.clone());
+        sync.checkpoint()?;
+        assert!(sync.checkpoint.is_some());
+
+        sync.attach(buf.acquire(stream)?)?;
+        assert!(sync.checkpoint.is_none());
+
+        Ok(())
     }
 }
 

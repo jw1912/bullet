@@ -86,6 +86,7 @@ impl GpuBindings for Metal {
     type Ctx = c_int;
     type Stream = u64;
     type Event = ();
+    type Graph = ();
     type BlasHandle = u64;
     type Kernel = u64;
     type Module = u64;
@@ -117,6 +118,7 @@ impl GpuBindings for Metal {
                 warp_size: Some(32),
                 stream_mem_alloc: false,
                 vec_atomics: true,
+                graphs: false,
                 arch: None,
                 dialect: Dialect::Msl,
                 is_rocm: false,
@@ -245,7 +247,9 @@ impl GpuBindings for Metal {
         Self::context_memset(dev_ptr, bytes, value)
     }
 
-    unsafe fn stream_memcpy_d2h(_stream: u64, dst: *mut c_void, src: u64, bytes: usize) -> MetalResult {
+    unsafe fn stream_memcpy_d2h(stream: u64, dst: *mut c_void, src: u64, bytes: usize) -> MetalResult {
+        // The copy happens on the host right away, so work queued before it has to finish first
+        Self::stream_sync(stream)?;
         Self::context_memcpy_d2h(dst, src, bytes)
     }
 
@@ -294,6 +298,11 @@ impl GpuBindings for Metal {
 
     unsafe fn event_record(_event: (), stream: u64) -> MetalResult {
         Self::stream_sync(stream)
+    }
+
+    // Recording already synced the stream
+    unsafe fn event_sync(_event: ()) -> MetalResult {
+        Ok(())
     }
 
     unsafe fn stream_wait_event(_stream: u64, _event: ()) -> MetalResult {

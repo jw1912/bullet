@@ -40,6 +40,7 @@ impl GpuBindings for ROCm {
     type Ctx = c_int;
     type Stream = hipStream;
     type Event = hipEvent;
+    type Graph = ();
     type BlasHandle = hipblasHandle;
     type Kernel = hipFunction;
     type Module = hipModule;
@@ -67,6 +68,7 @@ impl GpuBindings for ROCm {
             warp_size: (warp_size % 32 == 0).then_some(warp_size as u8),
             stream_mem_alloc: false,
             vec_atomics: false,
+            graphs: false,
             arch: None,
             dialect: Dialect::CudaHip,
             is_rocm: true,
@@ -225,6 +227,10 @@ impl GpuBindings for ROCm {
 
     unsafe fn event_record(event: hipEvent, stream: hipStream) -> ROCmResult {
         error::runtime(hipEventRecord(event, stream))
+    }
+
+    unsafe fn event_sync(event: hipEvent) -> ROCmResult {
+        error::runtime(hipEventSynchronize(event))
     }
 
     unsafe fn stream_wait_event(stream: hipStream, event: hipEvent) -> ROCmResult {
@@ -475,6 +481,7 @@ mod raw {
         pub fn hipEventCreateWithFlags(event: *mut hipEvent, flags: c_uint) -> hipError;
         pub fn hipEventDestroy(event: hipEvent) -> hipError;
         pub fn hipEventRecord(event: hipEvent, stream: hipStream) -> hipError;
+        pub fn hipEventSynchronize(event: hipEvent) -> hipError;
 
         // Memory
         pub fn hipMalloc(dptr: *mut *mut c_void, bytesize: usize) -> hipError;

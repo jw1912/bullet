@@ -98,5 +98,5 @@ fn main() {
         track_grad_norms: false,
     };
 
-    train(&mut optimiser, schedule, loader, |_, _, _| {}, |_, _| {}).unwrap();
+    train(&mut optimiser, schedule, loader, |_, _| {}, |_, _| {}).unwrap();
 }
