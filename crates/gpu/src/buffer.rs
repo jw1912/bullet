@@ -11,33 +11,58 @@ use std::{
 
 use bullet_compiler::tensor::{DType, TValue, bf16, f16};
 
-use crate::runtime::{Device, Gpu, Stream};
+use crate::runtime::{Device, Event, Gpu, Stream};
 
 /// Keeps buffer ownership alive on a given stream until
 /// dropped, at which point it syncs the stream
+///
+/// By default this waits for everything on the stream, use
+/// `checkpoint` to allow for more work to be queued behind
+/// this without also having to wait for that
 pub struct SyncOnDrop<G: Gpu> {
     stream: Arc<Stream<G>>,
     guards: Vec<BufferGuard<G>>,
     values: Vec<Box<dyn Any>>,
+    checkpoint: Option<Event<G>>,
     synced: bool,
 }
 
 impl<G: Gpu> Drop for SyncOnDrop<G> {
     fn drop(&mut self) {
         if !self.synced {
-            self.stream.sync().unwrap();
+            self.wait().unwrap();
         }
     }
 }
 
 impl<G: Gpu> SyncOnDrop<G> {
     pub fn new(stream: Arc<Stream<G>>) -> Self {
-        Self { stream, guards: Vec::new(), values: Vec::new(), synced: false }
+        Self { stream, guards: Vec::new(), values: Vec::new(), checkpoint: None, synced: false }
     }
 
     pub fn sync(mut self) -> Result<(), G::Error> {
-        self.stream.sync()?;
+        self.wait()?;
         self.synced = true;
+        Ok(())
+    }
+
+    fn wait(&self) -> Result<(), G::Error> {
+        match &self.checkpoint {
+            Some(event) => event.sync(),
+            None => self.stream.sync(),
+        }
+    }
+
+    /// Mark the current end of the stream as the point this needs to
+    /// wait for, rather than waiting for whatever has been queued by
+    /// the time it is synced
+    ///
+    /// All work using the attached buffers has already been queued, so
+    /// is always covered. Attaching anything else clears the checkpoint.
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        let event = Event::new(self.stream.device())?;
+        self.stream.record(&event)?;
+        self.checkpoint = Some(event);
         Ok(())
     }
 
@@ -50,6 +75,7 @@ impl<G: Gpu> SyncOnDrop<G> {
 
         let SyncOnValue { mut sync, value } = other;
 
+        self.checkpoint = None;
         self.guards.append(&mut sync.guards);
         self.values.append(&mut sync.values);
         self.values.push(Box::new(value));
@@ -73,6 +99,7 @@ impl<G: Gpu> SyncOnDrop<G> {
             return Err("Guard is owned by a different stream!".to_string().into());
         }
 
+        self.checkpoint = None;
         self.guards.push(guard);
 
         Ok(())
@@ -95,6 +122,11 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     pub fn value(self) -> Result<T, G::Error> {
         self.sync.sync()?;
         Ok(self.value)
+    }
+
+    /// See `SyncOnDrop::checkpoint`
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        self.sync.checkpoint()
     }
 
     /// Get a reference to the stored value
@@ -127,6 +159,7 @@ impl<G: Gpu, T> SyncOnValue<G, T> {
     }
 
     pub fn attach_guard(&mut self, guard: BufferGuard<G>) {
+        self.sync.checkpoint = None;
         self.sync.guards.push(guard);
     }
 
@@ -233,6 +266,27 @@ impl<G: Gpu> Buffer<G> {
 
         unsafe {
             stream.memcpy_d2h(guard.ptr(), value.mut_ptr(), guard.bytes())?;
+        }
+
+        let mut sync = SyncOnDrop::new(stream.clone());
+        sync.attach(guard)?;
+
+        Ok(SyncOnValue::new(sync, value))
+    }
+
+    /// Queue a copy into pinned host memory on the given stream, which unlike
+    /// `to_host_async` does not block the host until the stream reaches the copy
+    pub fn to_pinned_async(
+        self: &Arc<Self>,
+        stream: &Arc<Stream<G>>,
+        value: PinnedBuffer<G>,
+    ) -> Result<SyncOnValue<G, PinnedBuffer<G>>, G::Error> {
+        self.check_matches(value.dtype(), value.size())?;
+
+        let guard = self.acquire(stream.clone())?;
+
+        unsafe {
+            stream.memcpy_d2h(guard.ptr(), value.ptr, guard.bytes())?;
         }
 
         let mut sync = SyncOnDrop::new(stream.clone());
@@ -650,16 +704,40 @@ mod mock_tests {
 
         let mut sync = SyncOnDrop::new(stream.clone());
         sync.absorb(buf.copy_from_pinned_async(&stream, pinned.clone())?)?;
+        sync.checkpoint()?;
 
         assert_eq!(Arc::strong_count(&pinned), 2);
         assert!(buf.acquire(other.clone()).is_err());
 
+        // a later step on the same stream is independent of the first
+        let mut later = buf.to_pinned_async(&stream, PinnedBuffer::zeroed(&device, DType::F32, 1)?)?;
+        later.checkpoint()?;
+
         sync.sync()?;
         assert_eq!(Arc::strong_count(&pinned), 1);
+        assert!(buf.acquire(other.clone()).is_err());
+
+        assert_eq!(later.value()?.to_host(), TValue::F32(vec![1.0]));
         assert!(buf.acquire(other.clone()).is_ok());
 
         let copy = buf.copy_from_pinned_async(&other, pinned.clone())?;
         assert!(SyncOnDrop::new(stream).absorb(copy).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn attaching_clears_checkpoint() -> Result<(), String> {
+        let device = Device::<MockGpu>::new(0)?;
+        let stream = device.new_stream()?;
+        let buf = Buffer::zeroed(&device, DType::F32, 1)?;
+
+        let mut sync = SyncOnDrop::new(stream.clone());
+        sync.checkpoint()?;
+        assert!(sync.checkpoint.is_some());
+
+        sync.attach(buf.acquire(stream)?)?;
+        assert!(sync.checkpoint.is_none());
 
         Ok(())
     }
