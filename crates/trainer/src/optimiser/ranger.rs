@@ -69,8 +69,8 @@ pub struct RangerLookahead<G: Gpu, S> {
     slow_initialised: bool,
     k: usize,
     step: usize,
-    op: CompiledKernel<G>,
-    init_op: CompiledKernel<G>,
+    op: Arc<CompiledKernel<G>>,
+    init_op: Arc<CompiledKernel<G>>,
 }
 
 impl<G: Gpu, S: OptimiserState<G>> OptimiserState<G> for RangerLookahead<G, S> {
@@ -88,32 +88,32 @@ impl<G: Gpu, S: OptimiserState<G>> OptimiserState<G> for RangerLookahead<G, S> {
         })
     }
 
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         let mut blocks = OptimiserUpdateSync::default();
 
         // slow weights must start from the fast weights, not zero,
         // otherwise the first sync scales every weight by `alpha`
         if !self.slow_initialised {
-            blocks.push_kernel(self.init_op.execute(
+            blocks.push(self.init_op.execute(
                 stream.clone(),
                 vec![weights.clone()],
                 vec![self.slow_params.clone()],
-            )?);
+            )?)?;
             self.slow_initialised = true;
         }
 
         self.step += 1;
-        blocks.extend_by(self.inner.update(stream, weights.clone(), grads, gradient_factor, learning_rate)?);
+        blocks.extend_by(self.inner.update(stream, weights.clone(), grads, gradient_factor, learning_rate)?)?;
 
         if self.step.is_multiple_of(self.k) {
-            blocks.push_kernel(self.op.execute(stream.clone(), Vec::new(), vec![weights, self.slow_params.clone()])?);
+            blocks.push(self.op.execute(stream.clone(), Vec::new(), vec![weights, self.slow_params.clone()])?)?;
         }
 
         Ok(blocks)

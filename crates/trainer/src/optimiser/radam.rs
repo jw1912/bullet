@@ -5,9 +5,9 @@ use std::{
     sync::Arc,
 };
 
-use bullet_compiler::tensor::{DType, DValue, IRTrace, TType, TValue};
+use bullet_compiler::tensor::{DType, IRTrace, TType, TValue};
 use bullet_gpu::{
-    buffer::Buffer,
+    buffer::{Buffer, DeviceScalar},
     kernel::{CompiledKernel, KernelSrc},
     pointwise::PointwiseBuilder,
     runtime::{Device, DeviceProps, Gpu, Stream},
@@ -83,13 +83,11 @@ impl RAdamParams {
 pub struct RAdam<G: Gpu> {
     momentum: Arc<Buffer<G>>,
     velocity: Arc<Buffer<G>>,
-    op: CompiledKernel<G>,
+    op: Arc<CompiledKernel<G>>,
     params: RAdamParams,
     step: usize,
-    step_size: Arc<Buffer<G>>,
-    denom: Arc<Buffer<G>>,
-    cpu_step_size: TValue,
-    cpu_denom: TValue,
+    step_size: DeviceScalar<G, f32>,
+    denom: DeviceScalar<G, i32>,
 }
 
 impl<G: Gpu> OptimiserState<G> for RAdam<G> {
@@ -104,22 +102,20 @@ impl<G: Gpu> OptimiserState<G> for RAdam<G> {
             op,
             params: default_params,
             step: 0,
-            step_size: Buffer::from_host(device, &TValue::zeros(DType::F32, 1))?,
-            denom: Buffer::from_host(device, &TValue::zeros(DType::I32, 1))?,
-            cpu_step_size: TValue::F32(vec![0.0]),
-            cpu_denom: TValue::I32(vec![0]),
+            step_size: DeviceScalar::zeroed(device)?,
+            denom: DeviceScalar::zeroed(device)?,
         })
     }
 
     #[allow(unused)]
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         assert_eq!(weights.size(), self.momentum.size());
         assert_eq!(weights.size(), self.velocity.size());
 
@@ -144,19 +140,16 @@ impl<G: Gpu> OptimiserState<G> for RAdam<G> {
 
         let denom = i32::from(n_sma > params.n_sma_threshold);
 
-        self.cpu_step_size.write(0, DValue::F32(step_size));
-        self.cpu_denom.write(0, DValue::I32(denom));
-
         let mut sync = OptimiserUpdateSync::default();
 
-        sync.push_copy(self.step_size.copy_from_host_async(stream, &self.cpu_step_size)?);
-        sync.push_copy(self.denom.copy_from_host_async(stream, &self.cpu_denom)?);
+        sync.push(self.step_size.write_async(stream, step_size)?)?;
+        sync.push(self.denom.write_async(stream, denom)?)?;
 
-        sync.push_kernel(self.op.execute(
+        sync.push(self.op.execute(
             stream.clone(),
-            vec![gradient_factor, learning_rate, self.step_size.clone(), self.denom.clone(), grads],
+            vec![gradient_factor, learning_rate, self.step_size.buffer().clone(), self.denom.buffer().clone(), grads],
             vec![weights, self.momentum.clone(), self.velocity.clone()],
-        )?);
+        )?)?;
 
         Ok(sync)
     }

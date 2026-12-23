@@ -24,14 +24,14 @@ where
         Ok(Self { optimiser: O::new(device, size, params.into())?, phantom_data: PhantomData })
     }
 
-    fn update<'a>(
-        &'a mut self,
+    fn update(
+        &mut self,
         stream: &Arc<Stream<G>>,
         weights: Arc<Buffer<G>>,
         grads: Arc<Buffer<G>>,
         gradient_factor: Arc<Buffer<G>>,
         learning_rate: Arc<Buffer<G>>,
-    ) -> OptimiserUpdateResult<'a, G> {
+    ) -> OptimiserUpdateResult<G> {
         self.optimiser.update(stream, weights, grads, gradient_factor, learning_rate)
     }
 
