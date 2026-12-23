@@ -227,6 +227,10 @@ impl GpuBindings for ROCm {
         error::runtime(hipEventRecord(event, stream))
     }
 
+    unsafe fn event_sync(event: hipEvent) -> ROCmResult {
+        error::runtime(hipEventSynchronize(event))
+    }
+
     unsafe fn stream_wait_event(stream: hipStream, event: hipEvent) -> ROCmResult {
         error::runtime(hipStreamWaitEvent(stream, event, 0))
     }
@@ -475,6 +479,7 @@ mod raw {
         pub fn hipEventCreateWithFlags(event: *mut hipEvent, flags: c_uint) -> hipError;
         pub fn hipEventDestroy(event: hipEvent) -> hipError;
         pub fn hipEventRecord(event: hipEvent, stream: hipStream) -> hipError;
+        pub fn hipEventSynchronize(event: hipEvent) -> hipError;
 
         // Memory
         pub fn hipMalloc(dptr: *mut *mut c_void, bytesize: usize) -> hipError;

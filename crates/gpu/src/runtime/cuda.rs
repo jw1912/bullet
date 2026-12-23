@@ -245,6 +245,10 @@ impl GpuBindings for Cuda {
         error::driver(cuEventRecord(event, stream))
     }
 
+    unsafe fn event_sync(event: CUevent) -> CudaResult {
+        error::driver(cuEventSynchronize(event))
+    }
+
     unsafe fn stream_wait_event(stream: CUstream, event: CUevent) -> CudaResult {
         error::driver(cuStreamWaitEvent(stream, event, 0))
     }
@@ -512,6 +516,7 @@ mod raw {
         pub fn cuEventCreate(phEvent: *mut CUevent, Flags: c_uint) -> CUresult;
         pub fn cuEventDestroy_v2(hEvent: CUevent) -> CUresult;
         pub fn cuEventRecord(hEvent: CUevent, hStream: CUstream) -> CUresult;
+        pub fn cuEventSynchronize(hEvent: CUevent) -> CUresult;
 
         // Memory
         pub fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;

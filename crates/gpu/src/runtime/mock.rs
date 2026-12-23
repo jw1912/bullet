@@ -317,6 +317,16 @@ impl GpuBindings for MockGpu {
         Ok(())
     }
 
+    unsafe fn event_sync(event: MockEvent) -> MockResult {
+        on_current(event.device)?;
+
+        if !RECORDED.lock().unwrap().contains(&event.id) {
+            return Err("Synced an event that was never recorded!".to_string());
+        }
+
+        Ok(())
+    }
+
     unsafe fn stream_wait_event(stream: MockStream, event: MockEvent) -> MockResult {
         on_current(stream.device)?;
 

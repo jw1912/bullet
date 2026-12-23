@@ -421,6 +421,13 @@ impl<G: Gpu> Event<G> {
         Ok(Self { inner, device })
     }
 
+    /// Block the host thread until all work captured by the most
+    /// recent record of this event has completed
+    pub fn sync(&self) -> Result<(), G::Error> {
+        self.device.set()?;
+        unsafe { G::event_sync(self.inner) }
+    }
+
     pub fn device(&self) -> Arc<Device<G>> {
         self.device.clone()
     }

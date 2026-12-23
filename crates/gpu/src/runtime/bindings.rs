@@ -184,6 +184,9 @@ pub trait GpuBindings: 'static {
 
     unsafe fn event_record(event: Self::Event, stream: Self::Stream) -> Result<(), Self::Err>;
 
+    /// Block the host until the most recent record of `event` has completed
+    unsafe fn event_sync(event: Self::Event) -> Result<(), Self::Err>;
+
     unsafe fn stream_wait_event(stream: Self::Stream, event: Self::Event) -> Result<(), Self::Err>;
 
     unsafe fn kernel_load(func: Self::Kernel) -> Result<(), Self::Err>;
