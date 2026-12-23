@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod function;
+pub mod graph;
 pub mod kernel;
 pub mod pointwise;
 pub mod runtime;

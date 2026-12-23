@@ -86,6 +86,7 @@ impl GpuBindings for Metal {
     type Ctx = c_int;
     type Stream = u64;
     type Event = ();
+    type Graph = ();
     type BlasHandle = u64;
     type Kernel = u64;
     type Module = u64;
@@ -117,6 +118,7 @@ impl GpuBindings for Metal {
                 warp_size: Some(32),
                 stream_mem_alloc: false,
                 vec_atomics: true,
+                graphs: false,
                 arch: None,
                 dialect: Dialect::Msl,
                 is_rocm: false,
