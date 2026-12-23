@@ -58,6 +58,12 @@ impl<G: Gpu> OptimiserUpdateSync<G> {
         Ok(())
     }
 
+    /// Only wait for work queued up until now when syncing,
+    /// see `SyncOnDrop::checkpoint`
+    pub fn checkpoint(&mut self) -> Result<(), G::Error> {
+        self.syncs.iter_mut().try_for_each(SyncOnDrop::checkpoint)
+    }
+
     pub fn sync(self) -> Result<(), G::Error> {
         self.syncs.into_iter().try_for_each(SyncOnDrop::sync)
     }

@@ -7,19 +7,24 @@ pub use dataloader::{DataLoader, DataLoadingError, HostPool, PreparedBatchHost};
 pub use events::TrainingEvent;
 pub use schedule::{Step, TrainingSchedule, TrainingSteps};
 
-use std::{collections::BTreeMap, sync::mpsc, thread, time::Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, mpsc},
+    thread,
+    time::Instant,
+};
 
 use bullet_compiler::{
     model::Layout,
     tensor::{DType, IRTrace, TValue},
 };
 use bullet_gpu::{
-    buffer::{Buffer, SyncOnValue},
+    buffer::{Buffer, DeviceScalar, PinnedBuffer, SyncOnValue},
     function::Function,
     runtime::{self, Device, Gpu},
 };
 
-use crate::optimiser::{Optimiser, OptimiserState};
+use crate::optimiser::{Optimiser, OptimiserState, OptimiserUpdateSync};
 
 #[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal")))]
 pub type DefaultDevice = Device<runtime::mock::MockGpu>;
@@ -47,6 +52,46 @@ pub enum TrainingError<G: Gpu> {
 impl<G: Gpu> From<DataLoadingError> for TrainingError<G> {
     fn from(value: DataLoadingError) -> Self {
         Self::DataLoadingError(value)
+    }
+}
+
+/// A step that has been queued on the device, and may still be running.
+/// Dropping this also waits for the step to finish.
+struct QueuedStep<'a, G: Gpu> {
+    step: Step,
+    learning_rate: f32,
+    backward: SyncOnValue<G, &'a Function<G>>,
+    update: OptimiserUpdateSync<G>,
+    loss: SyncOnValue<G, PinnedBuffer<G>>,
+    sq_norms: Option<SyncOnValue<G, PinnedBuffer<G>>>,
+}
+
+struct FinishedStep {
+    step: Step,
+    learning_rate: f32,
+    loss: f32,
+    sq_norms: Option<Vec<f32>>,
+}
+
+impl<G: Gpu> QueuedStep<'_, G> {
+    /// Wait for this step (but not any that were queued after it) to finish
+    fn finish(self, pool: &HostPool<G>) -> Result<FinishedStep, G::Error> {
+        self.backward.value()?;
+        self.update.sync()?;
+
+        let read = |buf: SyncOnValue<G, PinnedBuffer<G>>| -> Result<Vec<f32>, G::Error> {
+            let buf = buf.value()?;
+            let values = buf.as_slice::<f32>().unwrap().to_vec();
+            pool.give(buf);
+            Ok(values)
+        };
+
+        Ok(FinishedStep {
+            step: self.step,
+            learning_rate: self.learning_rate,
+            loss: read(self.loss)?[0],
+            sq_norms: self.sq_norms.map(read).transpose()?,
+        })
     }
 }
 
@@ -82,6 +127,13 @@ pub fn measure_max_cpu_throughput(dataloader: impl DataLoader, steps: TrainingSt
     Ok(())
 }
 
+/// Train the network, queueing each step on the device before the previous one has
+/// been reported so that the device is not left idle in between.
+///
+/// `batch_callback` is therefore called when the following step may already be queued:
+/// weights read from the optimiser may include that step, and changes to the optimiser
+/// only affect the steps after it. The last step of a superbatch is always reported
+/// before any more are queued, so none of this applies to `superbatch_callback`.
 pub fn train<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
@@ -96,6 +148,7 @@ pub fn train<G: Gpu, O: OptimiserState<G>>(
     })
 }
 
+/// See `train`
 pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
     optimiser: &mut Optimiser<G, O>,
     schedule: TrainingSchedule,
@@ -133,10 +186,11 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
     let (sender, receiver) = mpsc::sync_channel::<PreparedBatchHost<G>>(32);
 
     let pool = HostPool::new(device.clone());
+    let loader_pool = pool.clone();
     let dataloader = thread::spawn(move || {
         let mut step = Step::from(steps);
 
-        dataloader.map_batches(&pool, step, steps.batch_size, |batch| {
+        dataloader.map_batches(&loader_pool, step, steps.batch_size, |batch| {
             if sender.send(batch).is_err() {
                 return true;
             }
@@ -183,7 +237,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
 
     let tgf = TValue::F32(vec![1.0 / steps.batch_size as f32]);
     let tgf = Buffer::from_host(&device, &tgf).map_err(TrainingError::Unexpected)?;
-    let tlr = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(TrainingError::Unexpected)?;
+    let mut tlr = DeviceScalar::<G, f32>::zeroed(&device).map_err(TrainingError::Unexpected)?;
     let loss = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(TrainingError::Unexpected)?;
 
     tensor_map.insert(*map.get(&defn.loss().unwrap()).unwrap(), loss.clone());
@@ -224,75 +278,21 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
 
     observer(&TrainingEvent::TrainingReady { setup_time: timer.elapsed() });
 
-    while batch_queued {
-        if step.finished() {
-            return Err(TrainingError::DataLoadingError(DataLoadingError::TooManyBatchesReceived));
-        }
-
-        let lrate = lr(step);
-        let lrdrop = TValue::F32(vec![lrate]);
-        let lrdrop = tlr.copy_from_host_async(&copy_stream, &lrdrop).map_err(TrainingError::Unexpected)?;
-
-        let compute_block1 =
-            backwards.execute(compute_stream.clone(), &tensor_map).map_err(TrainingError::GradientCalculationError)?;
-
-        lrdrop.value().map_err(TrainingError::Unexpected)?;
-
-        let compute_block2 = optimiser
-            .update(&compute_stream, tgf.clone(), tlr.clone(), &gradients)
-            .map_err(TrainingError::OptimiserUpdateError)?;
-
-        if let Ok(next_batch_host) = receiver.recv() {
-            drop(
-                next_batch_host
-                    .copy_to_device_async(&copy_stream, &next_on_device)
-                    .map_err(TrainingError::Unexpected)?,
-            );
-            std::mem::swap(&mut batch_on_device, &mut next_on_device);
-
-            for (id, name) in &input_names {
-                *tensor_map.get_mut(id).unwrap() = batch_on_device.get(name).unwrap().clone();
-            }
-        } else {
-            batch_queued = false;
-        }
-
-        let _ = compute_block1.value().map_err(TrainingError::Unexpected)?;
-        compute_block2.sync().map_err(TrainingError::Unexpected)?;
-
-        let TValue::F32(loss) = loss
-            .to_host_async(&copy_stream)
-            .map(SyncOnValue::value)
-            .map_err(TrainingError::Unexpected)?
-            .map_err(TrainingError::Unexpected)?
-        else {
-            panic!()
-        };
-        let [loss] = loss[..] else { panic!() };
+    let mut report = |optimiser: &mut Optimiser<G, O>, finished: FinishedStep| {
+        let FinishedStep { step, learning_rate, loss, sq_norms } = finished;
         let error = loss / steps.batch_size as f32;
 
         running_loss += error;
 
-        let grad_norm = if let Some((names, buf)) = &norms {
-            let TValue::F32(sqnorms) = buf
-                .to_host_async(&copy_stream)
-                .map(SyncOnValue::value)
-                .map_err(TrainingError::Unexpected)?
-                .map_err(TrainingError::Unexpected)?
-            else {
-                panic!()
-            };
-
-            let norms = sqnorms.iter().map(|sq| sq.sqrt() / steps.batch_size as f32);
-            Some(names.iter().cloned().zip(norms).collect())
-        } else {
-            None
-        };
+        let grad_norm = norms.as_ref().zip(sq_norms).map(|((names, _), sq_norms)| {
+            let norms = sq_norms.iter().map(|sq| sq.sqrt() / steps.batch_size as f32);
+            names.iter().cloned().zip(norms).collect()
+        });
 
         observer(&TrainingEvent::BatchCompleted {
             step,
             loss: error,
-            learning_rate: lrate,
+            learning_rate,
             elapsed: timer.elapsed(),
             superbatch_elapsed: superbatch_timer.elapsed(),
             grad_norm,
@@ -314,6 +314,78 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
             superbatch_callback(optimiser, step);
 
             superbatch_timer = Instant::now();
+        }
+    };
+
+    // At most two steps are ever queued. Everything a step does goes through `compute_stream`,
+    // so steps run in order and can share all of their buffers on the device, other than the
+    // batch: that is copied over whilst the step before it is running, and so must go into the
+    // buffers of the step before that, which will have finished.
+    let mut previous: Option<QueuedStep<G>> = None;
+
+    while batch_queued {
+        if step.finished() {
+            return Err(TrainingError::DataLoadingError(DataLoadingError::TooManyBatchesReceived));
+        }
+
+        let learning_rate = lr(step);
+        let lr_copy = tlr.write_async(&compute_stream, learning_rate).map_err(TrainingError::Unexpected)?;
+
+        let mut backward =
+            backwards.execute(compute_stream.clone(), &tensor_map).map_err(TrainingError::GradientCalculationError)?;
+
+        let mut update = optimiser
+            .update(&compute_stream, tgf.clone(), tlr.buffer().clone(), &gradients)
+            .map_err(TrainingError::OptimiserUpdateError)?;
+        update.push(lr_copy).map_err(TrainingError::Unexpected)?;
+
+        let read_back = |buf: &Arc<Buffer<G>>| -> Result<_, G::Error> {
+            let mut sync = buf.to_pinned_async(&compute_stream, pool.take(buf.dtype(), buf.size())?)?;
+            sync.checkpoint()?;
+            Ok(sync)
+        };
+
+        let loss = read_back(&loss).map_err(TrainingError::Unexpected)?;
+        let sq_norms = norms.as_ref().map(|(_, buf)| read_back(buf)).transpose().map_err(TrainingError::Unexpected)?;
+
+        backward.checkpoint().map_err(TrainingError::Unexpected)?;
+        update.checkpoint().map_err(TrainingError::Unexpected)?;
+
+        let queued = QueuedStep { step, learning_rate, backward, update, loss, sq_norms };
+
+        // The device now has this step to be getting on with, so there is time to finish off the
+        // previous one (which releases `next_on_device`) and prepare the next
+        let finished = previous.take().map(|step| step.finish(&pool)).transpose().map_err(TrainingError::Unexpected)?;
+
+        let next_batch_host = receiver.recv().ok();
+        let batch_copy = next_batch_host
+            .as_ref()
+            .map(|batch| batch.copy_to_device_async(&copy_stream, &next_on_device))
+            .transpose()
+            .map_err(TrainingError::Unexpected)?;
+
+        if let Some(finished) = finished {
+            report(optimiser, finished);
+        }
+
+        if let Some(batch_copy) = batch_copy {
+            for copy in batch_copy {
+                copy.value().map_err(TrainingError::Unexpected)?;
+            }
+
+            std::mem::swap(&mut batch_on_device, &mut next_on_device);
+
+            for (id, name) in &input_names {
+                *tensor_map.get_mut(id).unwrap() = batch_on_device.get(name).unwrap().clone();
+            }
+        } else {
+            batch_queued = false;
+        }
+
+        if batch_queued && step.batch() != step.batches_per_superbatch() - 1 {
+            previous = Some(queued);
+        } else {
+            report(optimiser, queued.finish(&pool).map_err(TrainingError::Unexpected)?);
         }
 
         step.step();
