@@ -1,23 +1,18 @@
-//! Gather-based sparse matmul backwards, as two ops.
+//! Gather-based sparse matmul backwards.
 //!
-//! The default lowering of [`SparseMatmulBwdMulti`] does one global `atomicAdd` per (position,
-//! active feature, row), which makes it bound by L2 atomic throughput. Where supported it is
-//! instead split into
+//! The default lowering of [`SparseMatmulBwdMulti`] does one global atomic per (position, active
+//! feature, row), which bottlenecks on L2. Where supported it is instead split into two ops:
 //!
-//! - [`SortSparseIndices`], which only depends on the sparse indices, and sorts the
-//!   (position, index list) pairs of each chunk of [`POSITIONS`] positions by feature;
-//! - [`SparseMatmulBwdSorted`], which walks the sorted pairs to sum the gradients of each feature
-//!   before they reach memory, and is fused with the calculation of those gradients.
+//! - [`SortSparseIndices`] sorts the active features of each chunk of [`POSITIONS`] positions;
+//! - [`SparseMatmulBwdSorted`] uses that to sum the gradients for each feature in a chunk
+//!   in registers, so only needs one global atomic per (chunk, distinct feature, row).
 
-use std::fmt::Write;
+use std::collections::BTreeSet;
 
-use bullet_compiler::{
-    ir::IRError,
-    tensor::{
-        DType, DValue, IRTrace, OpType, Size, TType, TValue, TensorIR, TensorOp,
-        operation::SparseMatmulBwdMulti,
-        transform::{IRTransform, modify::AddOperation},
-    },
+use bullet_compiler::tensor::{
+    DType, IRTrace, OpType, Size, TType, TValue, TensorIR, TensorOp,
+    operation::SparseMatmulBwdMulti,
+    transform::{IRTransform, modify::AddOperation},
 };
 
 use crate::{
@@ -25,176 +20,122 @@ use crate::{
     runtime::{DeviceProps, Dialect, Dim3},
 };
 
-/// Positions per chunk.
-pub const POSITIONS: usize = 64;
-/// Rows handled by each block of the backward kernel, one per lane of a warp.
-pub const ROWS: usize = 32;
-/// The gradients of each block of the backward kernel are kept in shared memory.
-const MAX_STAGE_BYTES: usize = 48 * 1024;
-const SORT_THREADS: u32 = 256;
-/// Most counters of the counting sort, which live in shared memory: with more
-/// features than that, features are binned by their low bits.
-const MAX_BINS: usize = 8192;
+/// Positions per chunk
+const POSITIONS: usize = 64;
+/// Rows handled by each block of the backward, one per lane of a warp
+const ROWS: usize = 32;
+/// Threads in each block of the backward
+const THREADS: usize = 512;
+/// Counters used to sort, features with the same low bits share one
+const BINS: usize = 8192;
+/// Gradients take 8KB of shared memory per term, and sums over rows 2KB each, of the 48KB allowed
+const MAX_TERMS: usize = 5;
+pub const MAX_ROW_SUMS: usize = 4;
 
-/// For each chunk of [`POSITIONS`] positions, sort the (position, index list) pairs by feature.
-///
-/// Takes `lists` lists of sparse indices, and returns
-/// - `[batch / POSITIONS, POSITIONS * nnz * lists]` pairs, each being
-///   `(feature << pair_bits) | (position in chunk * lists + list)`;
-/// - the number of pairs in each chunk, after which the contents are unspecified.
-///
-/// Features that share their low bits may be interleaved if there are more than [`MAX_BINS`].
+/// Takes `lists` lists of sparse indices, and for each chunk returns
+/// - pairs of `(feature << pair_bits) | (position in chunk * lists + list)`, such that
+///   equal features are (mostly, if they share a counter) next to each other;
+/// - the number of pairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SortSparseIndices {
-    batch: Size,
-    cols: Size,
-    nnz: Size,
-    lists: usize,
+    pub batch: Size,
+    pub cols: Size,
+    pub nnz: Size,
+    pub lists: usize,
 }
 
 impl SortSparseIndices {
-    pub fn new(batch: Size, cols: Size, nnz: Size, lists: usize) -> Result<Self, IRError> {
-        let sort = Self { batch, cols, nnz, lists };
-
-        if lists == 0 || !batch.is_multiple_of(POSITIONS.into()) {
-            return Err(format!("Batch size must be a multiple of {POSITIONS}!").into());
-        }
-
-        if cols.get() > 1 << (31 - sort.pair_bits()) {
-            return Err("Feature does not fit in a sorted pair!".into());
-        }
-
-        Ok(sort)
-    }
-
-    pub fn batch(&self) -> Size {
-        self.batch
-    }
-
-    pub fn cols(&self) -> Size {
-        self.cols
-    }
-
-    pub fn nnz(&self) -> Size {
-        self.nnz
-    }
-
-    pub fn lists(&self) -> usize {
-        self.lists
-    }
-
-    pub fn chunks(&self) -> usize {
+    fn chunks(&self) -> usize {
         self.batch.get() / POSITIONS
     }
 
     /// Space for pairs in each chunk
-    pub fn chunk_pairs(&self) -> usize {
+    fn chunk_pairs(&self) -> usize {
         POSITIONS * self.nnz.get() * self.lists
     }
 
-    /// Bits of a sorted pair below the feature
-    pub fn pair_bits(&self) -> u32 {
+    /// Bits of a pair below the feature
+    fn pair_bits(&self) -> u32 {
         (POSITIONS * self.lists).next_power_of_two().trailing_zeros()
     }
 
-    fn bins(&self) -> usize {
-        self.cols.get().min(MAX_BINS)
-    }
+    fn lower(&self) -> KernelSrc {
+        let Self { cols, nnz, lists, .. } = *self;
+        let bins = cols.get().min(BINS);
+        let params = (0..lists).map(|i| format!("const int* idx{i}, ")).collect::<String>();
+        let idxs = (0..lists).map(|i| format!("idx{i}")).collect::<Vec<_>>().join(", ");
 
-    /// CUDA only
-    fn lower(&self) -> Result<KernelSrc, IRError> {
-        let lists = self.lists;
-        let [cols, nnz] = [self.cols, self.nnz].map(|x| x.get());
-        let pair_bits = self.pair_bits();
-        let chunk_pairs = self.chunk_pairs();
-        let bins = self.bins();
-        let bin = if cols <= MAX_BINS { "sb_j".to_string() } else { format!("(sb_j & {})", MAX_BINS - 1) };
-        let name = "sort_sparse_indices";
-
-        let mut source = String::new();
-        let params = (0..lists).map(|p| format!("const int* sb_idx{p}")).collect::<Vec<_>>().join(", ");
-        let select = (0..lists).rev().fold(String::new(), |acc, p| {
-            if acc.is_empty() { format!("sb_idx{p}") } else { format!("sb_p == {p} ? sb_idx{p} : {acc}") }
-        });
-        let rows_loop = |body: &str| {
+        let for_each_feature = |body: String| {
             format!(
                 "\
-    for (int sb_row = threadIdx.x; sb_row < {pr}; sb_row += blockDim.x) {{
-        const int sb_p = sb_row % {lists};
-        const int* sb_idx = {select};
-        for (int sb_i = 0; sb_i < {nnz}; sb_i++) {{
-            const int sb_j = sb_idx[(sb_b0 + sb_row / {lists}) * {nnz} + sb_i];
-            if (sb_j < 0 || sb_j >= {cols}) break;
+    for (int slot = threadIdx.x; slot < {slots}; slot += blockDim.x) {{
+        const int* idx = idxs[slot % {lists}] + (blockIdx.x * {POSITIONS} + slot / {lists}) * {nnz};
+        for (int i = 0; i < {nnz}; i++) {{
+            const int feature = idx[i];
+            if (feature < 0 || feature >= {cols}) break;
             {body}
         }}
     }}",
-                pr = POSITIONS * lists,
+                slots = POSITIONS * lists,
+                nnz = nnz.get(),
+                cols = cols.get(),
             )
         };
-        write!(
-            &mut source,
+
+        // counting sort
+        let source = format!(
             "\
-extern \"C\" __global__ void {name}({params}, int* sb_pairs, int* sb_counts) {{
-    __shared__ int sb_hist[{bins}];
-    __shared__ int sb_total;
-    const int sb_b0 = blockIdx.x * {POSITIONS};
-    for (int sb_k = threadIdx.x; sb_k < {bins}; sb_k += blockDim.x) sb_hist[sb_k] = 0;
+extern \"C\" __global__ void sort_sparse_indices({params}int* pairs, int* counts) {{
+    __shared__ int bins[{bins}];
+    const int* idxs[] = {{ {idxs} }};
+    for (int i = threadIdx.x; i < {bins}; i += blockDim.x) bins[i] = 0;
     __syncthreads();
 {count}
     __syncthreads();
+    // exclusive prefix sum, each lane handling a contiguous range of bins
     if (threadIdx.x < 32) {{
-        const int sb_per = ({bins} + 31) / 32;
-        const int sb_lane = threadIdx.x;
-        int sb_sum = 0;
-        for (int sb_i = 0; sb_i < sb_per; sb_i++) {{
-            const int sb_k = sb_lane * sb_per + sb_i;
-            if (sb_k < {bins}) sb_sum += sb_hist[sb_k];
+        const int start = threadIdx.x * {per_lane};
+        const int end = min(start + {per_lane}, {bins});
+        int total = 0;
+        for (int i = start; i < end; i++) total += bins[i];
+        for (int offset = 1; offset < 32; offset *= 2) {{
+            const int below = __shfl_up_sync(0xffffffff, total, offset);
+            if (threadIdx.x >= offset) total += below;
         }}
-        int sb_incl = sb_sum;
-        for (int sb_o = 1; sb_o < 32; sb_o <<= 1) {{
-            const int sb_v = __shfl_up_sync(0xffffffff, sb_incl, sb_o);
-            if (sb_lane >= sb_o) sb_incl += sb_v;
+        if (threadIdx.x == 31) counts[blockIdx.x] = total;
+        for (int i = end - 1; i >= start; i--) {{
+            total -= bins[i];
+            bins[i] = total;
         }}
-        int sb_run = sb_incl - sb_sum;
-        for (int sb_i = 0; sb_i < sb_per; sb_i++) {{
-            const int sb_k = sb_lane * sb_per + sb_i;
-            if (sb_k < {bins}) {{
-                const int sb_v = sb_hist[sb_k];
-                sb_hist[sb_k] = sb_run;
-                sb_run += sb_v;
-            }}
-        }}
-        if (sb_lane == 31) sb_total = sb_incl;
     }}
     __syncthreads();
-    int* sb_out = sb_pairs + blockIdx.x * {chunk_pairs};
+    pairs += blockIdx.x * {chunk_pairs};
 {scatter}
-    if (threadIdx.x == 0) sb_counts[blockIdx.x] = sb_total;
 }}
 ",
-            count = rows_loop(&format!("atomicAdd(&sb_hist[{bin}], 1);")),
-            scatter = rows_loop(&format!("sb_out[atomicAdd(&sb_hist[{bin}], 1)] = (sb_j << {pair_bits}) | sb_row;")),
-        )
-        .map_err(|e| IRError::from(format!("{e:?}")))?;
+            count = for_each_feature(format!("atomicAdd(&bins[feature % {BINS}], 1);")),
+            scatter = for_each_feature(format!(
+                "pairs[atomicAdd(&bins[feature % {BINS}], 1)] = (feature << {}) | slot;",
+                self.pair_bits()
+            )),
+            per_lane = bins.div_ceil(32),
+            chunk_pairs = self.chunk_pairs(),
+        );
 
-        let arg_order = (0..lists).map(|i| (i, true)).chain([(0, false), (1, false)]).collect();
-        let gdim = Dim3 { x: self.chunks().try_into().unwrap(), y: 1, z: 1 };
-
-        // safety: writes at most `chunk_pairs` pairs and one count for each chunk,
-        // and reads `nnz` indices for each position of each list
-        Ok(unsafe {
+        // safety: indices are read, and pairs written, only within the space for each chunk
+        unsafe {
             KernelSrc::new(
                 self.inputs(),
                 self.outputs(),
-                name.to_string(),
+                "sort_sparse_indices".to_string(),
                 source,
-                arg_order,
-                Default::default(),
-                gdim,
-                SORT_THREADS,
+                (0..lists).map(|i| (i, true)).chain([(0, false), (1, false)]).collect(),
+                BTreeSet::new(),
+                Dim3 { x: self.chunks().try_into().unwrap(), y: 1, z: 1 },
+                256,
                 0,
             )
-        })
+        }
     }
 }
 
@@ -209,34 +150,26 @@ impl OpType for SortSparseIndices {
     }
 
     fn outputs(&self) -> Vec<TType> {
-        vec![TType::new(self.batch * self.nnz * self.lists, DType::I32), TType::new(self.chunks(), DType::I32)]
+        [self.chunks() * self.chunk_pairs(), self.chunks()].map(|size| TType::new(size, DType::I32)).to_vec()
     }
 
     fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
-        let nnz = self.nnz.get();
+        let [TValue::I32(all_pairs), TValue::I32(counts)] = &mut outputs[..] else { return false };
 
-        for chunk in 0..self.chunks() {
+        for (chunk, count) in counts.iter_mut().enumerate() {
             let mut pairs = Vec::new();
 
             for slot in 0..POSITIONS * self.lists {
+                let TValue::I32(idx) = inputs[slot % self.lists] else { return false };
                 let position = chunk * POSITIONS + slot / self.lists;
-
-                for i in 0..nnz {
-                    let DValue::I32(feature) = inputs[slot % self.lists].read(position * nnz + i) else { panic!() };
-                    if feature < 0 || feature as usize >= self.cols.get() {
-                        break;
-                    }
-
-                    pairs.push((feature << self.pair_bits()) | slot as i32);
-                }
+                let features = idx.chunks(self.nnz.get()).nth(position).unwrap().iter();
+                let active = features.take_while(|&&x| x >= 0 && (x as usize) < self.cols.get());
+                pairs.extend(active.map(|x| (x << self.pair_bits()) | slot as i32));
             }
 
-            pairs.sort_by_key(|pair| (pair >> self.pair_bits()) as usize % self.bins());
-
-            outputs[1].write(chunk, DValue::I32(pairs.len() as i32));
-            for (i, pair) in pairs.into_iter().enumerate() {
-                outputs[0].write(chunk * self.chunk_pairs() + i, DValue::I32(pair));
-            }
+            pairs.sort();
+            *count = pairs.len() as i32;
+            all_pairs[chunk * self.chunk_pairs()..][..pairs.len()].copy_from_slice(&pairs);
         }
 
         true
@@ -247,56 +180,110 @@ impl OpType for SortSparseIndices {
     }
 }
 
-/// One of the matmuls accumulated by [`SparseMatmulBwdSorted`]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SortedTerm {
-    /// Which of the sorted index lists it uses
-    pub list: usize,
-    /// Offset into each column of the weights
-    pub offset: usize,
-}
-
 /// Same as [`SparseMatmulBwdMulti`], but takes the gradients
-/// of each term followed by the outputs of [`SortSparseIndices`].
+/// of each term followed by the outputs of [`SortSparseIndices`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SparseMatmulBwdSorted {
-    sort: SortSparseIndices,
-    rows: Size,
-    stride: Size,
-    terms: Vec<SortedTerm>,
+    pub sort: SortSparseIndices,
+    pub rows: Size,
+    pub stride: Size,
+    /// Index list and offset of each term
+    pub terms: Vec<(usize, usize)>,
 }
 
 impl SparseMatmulBwdSorted {
-    pub fn new(sort: SortSparseIndices, rows: Size, stride: Size, terms: Vec<SortedTerm>) -> Result<Self, IRError> {
-        if !rows.is_multiple_of(ROWS.into()) {
-            return Err(format!("Rows must be a multiple of {ROWS}!").into());
-        }
-
-        if terms.is_empty() || terms.len() * POSITIONS * ROWS * DType::F32.bytes() > MAX_STAGE_BYTES {
-            return Err("Gradients do not fit in shared memory!".into());
-        }
-
-        if terms.iter().any(|term| term.list >= sort.lists || term.offset + rows.get() > stride.get()) {
-            return Err("Term out of bounds!".into());
-        }
-
-        Ok(Self { sort, rows, stride, terms })
+    /// Each block handles `ROWS` rows of a chunk. Blocks with the same rows are launched together,
+    /// as they accumulate into the same (small) slice of the weights.
+    pub fn dims(&self) -> (Dim3, u32) {
+        let [x, y] = [self.sort.chunks(), self.rows.get() / ROWS].map(|x| x.try_into().unwrap());
+        (Dim3 { x, y, z: 1 }, THREADS as u32)
     }
 
-    pub fn sort(&self) -> SortSparseIndices {
-        self.sort
-    }
+    /// Given code that stages the gradients for a single (position, row), generate the body of the
+    /// whole kernel. `sums` are the names of the buffers that each `SumRows` accumulates into.
+    pub fn wrap_body(&self, body: &str, [weights, pairs, counts]: [String; 3], sums: &[String]) -> String {
+        let lists = self.sort.lists;
+        let pair_bits = self.sort.pair_bits();
+        let offsets = self.terms.iter().map(|term| term.1).collect::<BTreeSet<_>>();
 
-    pub fn rows(&self) -> Size {
-        self.rows
-    }
+        let init_sums = (0..sums.len()).map(|i| format!("float sum{i} = 0.0f;\n")).collect::<String>();
+        let share_sums = (0..sums.len())
+            .map(|i| format!("__shared__ float sums{i}[{THREADS}];\nsums{i}[threadIdx.x] = sum{i};\n"))
+            .collect::<String>();
+        let write_sums = sums
+            .iter()
+            .enumerate()
+            .map(|(i, buf)| {
+                format!(
+                    "\
+if (warp == 0) {{
+    for (int i = lane + 32; i < {THREADS}; i += 32) sum{i} += sums{i}[i];
+    atomicAdd({buf} + row, sum{i});
+}}
+"
+                )
+            })
+            .collect::<String>();
 
-    pub fn stride(&self) -> Size {
-        self.stride
-    }
+        let init = offsets.iter().map(|x| format!("float acc{x} = 0.0f;\n")).collect::<String>();
+        let accumulate = self
+            .terms
+            .iter()
+            .enumerate()
+            .map(|(i, (list, offset))| {
+                format!("        if (slot % {lists} == {list}) acc{offset} += stage[{i}][slot / {lists}][lane];\n")
+            })
+            .collect::<String>();
+        let flush = offsets
+            .iter()
+            .map(|x| {
+                format!(
+                    "if (acc{x} != 0.0f) atomicAdd({weights} + feature * {} + {x} + row, acc{x}); acc{x} = 0.0f;",
+                    self.stride.get()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
 
-    pub fn terms(&self) -> &[SortedTerm] {
-        &self.terms
+        format!(
+            "\
+__shared__ float stage[{terms}][{POSITIONS}][{ROWS}];
+const int lane = threadIdx.x % 32;
+const int warp = threadIdx.x / 32;
+const int row = blockIdx.y * {ROWS} + lane;
+{init_sums}\
+for (int pos = warp; pos < {POSITIONS}; pos += {warps}) {{
+const int tid = (blockIdx.x * {POSITIONS} + pos) * {rows} + row;
+{body}\
+}}
+{share_sums}\
+__syncthreads();
+{write_sums}\
+// each warp sums a slice of the sorted pairs, with each lane handling a row
+const int* chunk = {pairs} + blockIdx.x * {chunk_pairs};
+const int count = {counts}[blockIdx.x];
+const int end = count * (warp + 1) / {warps};
+int feature = -1;
+{init}\
+for (int start = count * warp / {warps}; start < end; start += 32) {{
+    const int loaded = start + lane < end ? chunk[start + lane] : 0;
+    for (int i = 0; i < 32 && start + i < end; i++) {{
+        const int pair = __shfl_sync(0xffffffff, loaded, i);
+        if (pair >> {pair_bits} != feature) {{
+            {flush}
+            feature = pair >> {pair_bits};
+        }}
+        const int slot = pair & {mask};
+{accumulate}    }}
+}}
+{flush}
+",
+            terms = self.terms.len(),
+            warps = THREADS / 32,
+            rows = self.rows.get(),
+            chunk_pairs = self.sort.chunk_pairs(),
+            mask = (1 << pair_bits) - 1,
+        )
     }
 }
 
@@ -316,10 +303,10 @@ impl OpType for SparseMatmulBwdSorted {
     }
 
     fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
-        let (gradients, sorted) = inputs.split_at(self.terms.len());
-        let ([TValue::I32(pairs), TValue::I32(counts)], TValue::F32(weights)) = (sorted, &mut *outputs[0]) else {
-            return false;
-        };
+        let [gradients @ .., TValue::I32(pairs), TValue::I32(counts)] = &inputs[..] else { return false };
+        let TValue::F32(weights) = &mut outputs[0] else { return false };
+        let [rows, stride] = [self.rows, self.stride].map(|x| x.get());
+        let SortSparseIndices { lists, .. } = self.sort;
 
         weights.fill(0.0);
 
@@ -327,15 +314,13 @@ impl OpType for SparseMatmulBwdSorted {
             for pair in &pairs[chunk * self.sort.chunk_pairs()..][..count as usize] {
                 let feature = (pair >> self.sort.pair_bits()) as usize;
                 let slot = (pair & ((1 << self.sort.pair_bits()) - 1)) as usize;
-                let position = chunk * POSITIONS + slot / self.sort.lists;
+                let position = chunk * POSITIONS + slot / lists;
 
-                for (term, gradients) in self.terms.iter().zip(gradients) {
+                for (&(list, offset), gradients) in self.terms.iter().zip(gradients) {
                     let TValue::F32(gradients) = gradients else { return false };
-
-                    if term.list == slot % self.sort.lists {
-                        for row in 0..self.rows.get() {
-                            weights[feature * self.stride.get() + term.offset + row] +=
-                                gradients[position * self.rows.get() + row];
+                    if slot % lists == list {
+                        for row in 0..rows {
+                            weights[feature * stride + offset + row] += gradients[position * rows + row];
                         }
                     }
                 }
@@ -350,51 +335,47 @@ impl OpType for SparseMatmulBwdSorted {
     }
 }
 
-/// Split [`SparseMatmulBwdMulti`] into [`SortSparseIndices`] and [`SparseMatmulBwdSorted`] where
-/// supported. Set `BULLET_SPARSE_BWD=0` to disable this.
+/// Split [`SparseMatmulBwdMulti`] into [`SortSparseIndices`] and [`SparseMatmulBwdSorted`]
+/// where supported. Set `BULLET_SPARSE_BWD=0` to disable this.
 #[derive(Clone, Debug)]
 pub struct SplitSparseMatmulBwd(pub(crate) DeviceProps);
 
 impl IRTransform for SplitSparseMatmulBwd {
     fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
-        let props = &self.0;
-
-        if props.dialect() != Dialect::CudaHip
-            || props.is_rocm()
-            || props.warp_size() != Some(32)
+        if self.0.dialect() != Dialect::CudaHip
+            || self.0.is_rocm()
             || std::env::var("BULLET_SPARSE_BWD").is_ok_and(|v| v == "0")
         {
             return Ok(());
         }
 
         for op in ir.operations() {
-            let Some(bwd) = op.data().downcast::<SparseMatmulBwdMulti>() else { continue };
-            let first = bwd.inner()[0].0;
+            let Some(multi) = op.data().downcast::<SparseMatmulBwdMulti>() else { continue };
+            let bwds = multi.inner();
+            let first = bwds[0].0;
 
-            if bwd.dtype() != DType::F32
-                || bwd.inner().iter().any(|x| x.0.nnz() != first.nnz() || x.0.stride() != first.stride())
+            // sorted and unique, so that equal `SortSparseIndices` can be eliminated
+            let lists = op.inputs().iter().skip(1).step_by(2).copied().collect::<BTreeSet<_>>();
+            let lists = lists.into_iter().collect::<Vec<_>>();
+            let gradients = op.inputs().iter().step_by(2).copied();
+            let terms = op.inputs().chunks(2).zip(bwds);
+            let terms = terms.map(|(input, bwd)| (lists.binary_search(&input[1]).unwrap(), bwd.0.offset())).collect();
+
+            let sort =
+                SortSparseIndices { batch: first.batch(), cols: first.cols(), nnz: first.nnz(), lists: lists.len() };
+            let sorted = SparseMatmulBwdSorted { sort, rows: first.rows(), stride: first.stride(), terms };
+
+            if first.dtype() == DType::F32
+                && bwds.len() <= MAX_TERMS
+                && bwds.iter().all(|bwd| bwd.0.nnz() == first.nnz())
+                && first.batch().get().is_multiple_of(POSITIONS)
+                && first.rows().get().is_multiple_of(ROWS)
+                && first.cols().get() <= 1 << (31 - sort.pair_bits())
             {
-                continue;
+                let pairs = ir.add_op(lists, Ok::<_, IRTrace>(sort))?;
+                let inputs = gradients.chain(pairs).collect::<Vec<_>>();
+                ir.replace_op(op.id(), AddOperation::new(inputs, Ok(TensorOp::new(sorted))))?;
             }
-
-            // consistent ordering, so that identical sorts can be eliminated
-            let mut lists = op.inputs().iter().skip(1).step_by(2).copied().collect::<Vec<_>>();
-            lists.sort();
-            lists.dedup();
-
-            let mut inputs = Vec::new();
-            let mut terms = Vec::new();
-            for (bwd, input) in bwd.inner().iter().zip(op.inputs().chunks_exact(2)) {
-                inputs.push(input[0]);
-                terms.push(SortedTerm { list: lists.binary_search(&input[1]).unwrap(), offset: bwd.0.offset() });
-            }
-
-            // anything unsupported is left to the default lowering
-            let Ok(sort) = SortSparseIndices::new(bwd.batch(), bwd.cols(), first.nnz(), lists.len()) else { continue };
-            let Ok(sorted) = SparseMatmulBwdSorted::new(sort, bwd.rows(), first.stride(), terms) else { continue };
-
-            inputs.extend(ir.add_op(lists, Ok::<_, IRTrace>(sort))?);
-            ir.replace_op(op.id(), AddOperation::new(inputs, Ok(TensorOp::new(sorted))))?;
         }
 
         Ok(())
@@ -409,8 +390,7 @@ impl IRTransform for CodegenSortSparseIndices {
     fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
         for op in ir.operations() {
             if let Some(sort) = op.data().downcast::<SortSparseIndices>() {
-                let add = AddOperation::new(op.inputs(), Ok(TensorOp::new(sort.lower()?)));
-                ir.replace_op(op.id(), add)?;
+                ir.replace_op(op.id(), AddOperation::new(op.inputs(), Ok(TensorOp::new(sort.lower()))))?;
             }
         }
 
@@ -480,7 +460,7 @@ mod tests {
                         0 => -1,
                         1 => cols as i32,
                         // features 8192 apart share a bin of the prep sort
-                        2 | 3 if cols > MAX_BINS => ((next() % 4) as usize * MAX_BINS + (next() % 3) as usize) as i32,
+                        2 | 3 if cols > BINS => ((next() % 4) as usize * BINS + (next() % 3) as usize) as i32,
                         v => (v as i32 * 7 + (next() % cols as u64) as i32) % cols as i32,
                     })
                     .collect(),
@@ -546,11 +526,9 @@ mod tests {
         let main = main.unwrap();
         assert_eq!(main.gdim, Dim3 { x: 3, y: 16, z: 1 });
 
-        // gradients must be read at the (position, row) they are staged for
-        let tid = "= (sb_b0 + sb_s) * 512 + sb_r0 + sb_c;";
-        let line = main.source.lines().find(|line| line.contains(tid)).unwrap();
-        let tid = line.trim().strip_prefix("const int ").unwrap().split(' ').next().unwrap();
-        assert_eq!(main.source.matches(&format!("[{tid}];")).count(), 3);
+        // which is laid out by (position, row), so must not have its launch order changed
+        assert!(main.source.contains("= tid;") && !main.source.contains(" / n"));
+        assert!(main.source.contains("sum0 += n"), "bias not summed before the atomic");
     }
 
     /// Different weights with the same features only need them sorted once,
@@ -594,8 +572,8 @@ mod tests {
         assert!(splits(128, 64, 40, 1, cuda()));
         assert!(splits(128, 64, 100_000, 1, cuda()));
         assert!(splits(128, 64, 1 << 24, 1, cuda()));
-        assert!(splits(128, 64, 40, 6, cuda()));
-        assert!(!splits(128, 64, 40, 7, cuda()), "gradients do not fit in shared memory");
+        assert!(splits(128, 64, 40, 5, cuda()));
+        assert!(!splits(128, 64, 40, 6, cuda()), "gradients do not fit in shared memory");
         assert!(!splits(128, 48, 40, 1, cuda()), "rows not a multiple of 32");
         assert!(!splits(96, 64, 40, 1, cuda()), "batch not a multiple of 64");
         assert!(!splits(128, 64, (1 << 25) + 1, 1, cuda()), "feature does not fit in a sorted pair");

@@ -109,8 +109,8 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
 
     match op {
         PointwiseOp::Buffer { .. } => None,
-        // needs the whole kernel to be laid out around it, see `PointwiseIR::lower_sorted_bwd`
-        PointwiseOp::SpMMTSorted { .. } => None,
+        PointwiseOp::Stage(i) => Some(format!("stage[{i}][pos][lane] = IN1;")),
+        PointwiseOp::SumRows(i) => Some(format!("sum{i} += IN1;")),
         PointwiseOp::Div => Some("const int OUT1 = IN1 / IN2;".into()),
         PointwiseOp::Rem => Some("const int OUT1 = IN1 % IN2;".into()),
         PointwiseOp::Read(io) => {

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bullet_compiler::tensor::{
-    DValue, IRTrace, Size,
+    DType, DValue, IRTrace, Size,
     operation::{
         BroadcastAcrossDimension, CABinaryOp, PadAcrossDimension, Power, ReduceAcrossDimension, Reduction,
         ScalarConstant, Select, SelectPad, SliceAcrossDimension, SparseMatmul, SparseMatmulBwdMulti, SubGraph, UnaryOp,
@@ -10,16 +10,20 @@ use bullet_compiler::tensor::{
 
 use crate::runtime::DeviceProps;
 
-use super::{PointwiseBuf, PointwiseBuilder, PointwiseIR, sparse::SparseMatmulBwdSorted};
+use super::{
+    PointwiseBuf, PointwiseBuilder, PointwiseIR,
+    sparse::{MAX_ROW_SUMS, SparseMatmulBwdSorted},
+};
 
 pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(PointwiseIR, bool)>, IRTrace> {
     let ir = sub.internal_graph();
 
     let mut size = None;
     let mut p2size = 2;
-    let mut has_sorted_bwd = false;
+    let mut sorted_bwd = None;
 
-    for op in ir.ordered_operations()? {
+    let ops = ir.ordered_operations()?;
+    for op in &ops {
         let data = op.data();
 
         let (new_size, align) = if op.data().is_input() {
@@ -68,19 +72,18 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
             (bwd.batch() * bwd.rows(), Size::from(1))
         } else if let Some(bwd) = data.downcast::<SparseMatmulBwdSorted>() {
-            // the whole kernel gets laid out around it, so there can only be one
-            if has_sorted_bwd || !ir.is_output(op.outputs()[0]) {
+            let sorted = &op.inputs()[bwd.terms.len()..];
+
+            // the whole kernel is laid out around it, so there can only be one
+            if sorted_bwd.is_some()
+                || !ir.is_output(op.outputs()[0])
+                || !(ir.is_input(sorted[0])? && ir.is_input(sorted[1])?)
+            {
                 return Ok(None);
             }
 
-            for &input in &op.inputs()[bwd.terms().len()..] {
-                if !ir.is_input(input)? {
-                    return Ok(None);
-                }
-            }
-
-            has_sorted_bwd = true;
-            (bwd.sort().batch() * bwd.rows(), Size::from(1))
+            sorted_bwd = Some(bwd);
+            (bwd.sort.batch * bwd.rows, Size::from(1))
         } else if let Some(pad) = data.downcast::<PadAcrossDimension>() {
             if !ir.is_input(op.inputs()[0])? {
                 return Ok(None);
@@ -137,8 +140,7 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
     // each row of the gradients is accumulated into different weights, so
     // this keeps the set of weights being updated at any one time small
-    // (sorted backwards passes instead choose their own launch order)
-    if !has_sorted_bwd
+    if sorted_bwd.is_none()
         && let Some(bwd) = ir.operations().iter().find_map(|op| op.data().downcast::<SparseMatmulBwdMulti>())
     {
         builder.launch_by_rows(bwd.rows().get());
@@ -161,8 +163,9 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
     let mut mapping = BTreeMap::new();
     let mut handled_writes = BTreeSet::new();
+    let mut row_sums = 0;
 
-    for op in ir.ordered_operations()? {
+    for op in &ops {
         let data = op.data();
 
         if op.data().is_input() {
@@ -226,16 +229,16 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             handled_writes.insert(out);
         } else if let Some(bwd) = data.downcast::<SparseMatmulBwdSorted>() {
             let out = op.outputs()[0];
-            let weights = *out_buf_map.get(&out).unwrap();
-
-            let (gradients, sorted) = op.inputs().split_at(bwd.terms().len());
+            let (gradients, sorted) = op.inputs().split_at(bwd.terms.len());
             let sorted = [sorted[0], sorted[1]].map(|input| *inp_buf_map.get(&input).unwrap());
 
-            for (&term, &gradients) in bwd.terms().iter().zip(gradients) {
-                let Some(gradients) = get_val(gradients, &mapping)? else { return Ok(None) };
-                weights.sparse_matmul_bwd_sorted(sorted, gradients, bwd, term);
+            let mut values = Vec::new();
+            for &gradient in gradients {
+                let Some(value) = get_val(gradient, &mapping)? else { return Ok(None) };
+                values.push(value);
             }
 
+            out_buf_map.get(&out).unwrap().sparse_matmul_bwd_sorted(sorted, &values, bwd.clone());
             handled_writes.insert(out);
         } else if let Some(pad) = data.downcast::<PadAcrossDimension>() {
             assert_eq!(p2size, 0);
@@ -307,6 +310,18 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
             let dest = *out_buf_map.get(&out).unwrap();
+            handled_writes.insert(out);
+
+            // e.g. bias gradients
+            if sorted_bwd.is_some_and(|bwd| bwd.rows == reduce.inner())
+                && reduce.outer().get() == 1
+                && reduce.dtype() == DType::F32
+                && row_sums < MAX_ROW_SUMS
+            {
+                builder.ir().sum_rows(dest.node(), value.node())?;
+                row_sums += 1;
+                continue;
+            }
 
             let dimen = i32::try_from(reduce.dimen().get()).unwrap();
             let inner = i32::try_from(reduce.inner().get()).unwrap();
@@ -316,8 +331,6 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let outer_idx = tid.div(inner * dimen);
 
             dest.atomic_add(inner * outer_idx + inner_idx, value);
-
-            handled_writes.insert(out);
         } else {
             unreachable!();
         };

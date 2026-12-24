@@ -34,8 +34,6 @@ pub struct DeviceProps {
     pub(super) arch: Option<String>,
     pub(super) dialect: Dialect,
     pub(super) is_rocm: bool,
-    /// Size of the L2 cache in bytes, when the runtime reports it.
-    pub(super) l2_size: Option<usize>,
 }
 
 impl DeviceProps {
@@ -52,7 +50,6 @@ impl DeviceProps {
             arch: None,
             dialect,
             is_rocm,
-            l2_size: None,
         }
     }
 
@@ -87,10 +84,6 @@ impl DeviceProps {
 
     pub fn is_rocm(&self) -> bool {
         self.is_rocm
-    }
-
-    pub fn l2_size(&self) -> Option<usize> {
-        self.l2_size
     }
 }
 
