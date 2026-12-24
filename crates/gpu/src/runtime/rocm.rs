@@ -72,6 +72,7 @@ impl GpuBindings for ROCm {
             arch: None,
             dialect: Dialect::CudaHip,
             is_rocm: true,
+            l2_size: None,
         })
     }
 

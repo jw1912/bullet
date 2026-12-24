@@ -122,6 +122,7 @@ impl GpuBindings for Metal {
                 arch: None,
                 dialect: Dialect::Msl,
                 is_rocm: false,
+                l2_size: None,
             })
         })
     }

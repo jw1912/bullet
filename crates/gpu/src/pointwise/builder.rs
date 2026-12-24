@@ -11,7 +11,11 @@ use bullet_compiler::{
     },
 };
 
-use crate::pointwise::{PointwiseIR, operations::PType};
+use crate::pointwise::{
+    PointwiseIR,
+    operations::PType,
+    sparse::{SortedTerm, SparseMatmulBwdSorted},
+};
 
 pub trait CoercesToPointwiseNode<'a> {
     /// Coerce into a node that is valid as an operand alongside a node of type `ty`,
@@ -188,6 +192,19 @@ impl<'a> PointwiseBuf<'a> {
     /// which is therefore zeroed before the kernel is launched
     pub fn sparse_matmul_bwd(self, indices: Self, gradients: PointwiseNode<'a>, matmul: SparseMatmul) {
         self.builder.ir().sparse_matmul_bwd(self.node, indices.node, gradients.node, matmul).unwrap();
+    }
+
+    /// Same as [`PointwiseBuf::sparse_matmul_bwd`] for a term of `bwd`, with `sorted`
+    /// being the outputs of [`SortSparseIndices`](super::sparse::SortSparseIndices)
+    pub(super) fn sparse_matmul_bwd_sorted(
+        self,
+        sorted: [Self; 2],
+        gradients: PointwiseNode<'a>,
+        bwd: &SparseMatmulBwdSorted,
+        term: SortedTerm,
+    ) {
+        let sorted = sorted.map(|buf| buf.node);
+        self.builder.ir().sparse_matmul_bwd_sorted(self.node, sorted, gradients.node, bwd, term).unwrap();
     }
 }
 

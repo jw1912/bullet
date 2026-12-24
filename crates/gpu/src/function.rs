@@ -26,6 +26,7 @@ use crate::{
     buffer::{Buffer, SyncOnDrop, SyncOnValue},
     kernel::KernelSrc,
     pointwise::{
+        sparse::{CodegenSortSparseIndices, SplitSparseMatmulBwd},
         transforms::{CodegenPointwise, FusePointwise, LowerPointwise},
         write::tystr,
     },
@@ -77,6 +78,7 @@ impl<G: Gpu> Function<G> {
         let props = device.props().clone();
         ir.transform(RewritePass(CopyToUnary))?;
         ir.transform(RewritePass(MatmulToBroadcastMul))?;
+        ir.transform(SplitSparseMatmulBwd(props.clone()))?;
         ir.transform(DuplicateScalarsAndIndexing)?;
         ir.transform(LowerPointwise(props.clone()))?;
         ir.transform(FusePointwise(props.clone()))?;
@@ -92,6 +94,7 @@ impl<G: Gpu> Function<G> {
         ir.transform(EliminateCommonSubExpressions)?;
         ir.transform(LowerPointwise(props.clone()))?;
         ir.transform(CodegenPointwise(props.clone()))?;
+        ir.transform(CodegenSortSparseIndices)?;
         ir.transform(CodegenReduction(props.clone()))?;
 
         let mut maps = BTreeMap::new();

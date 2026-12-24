@@ -163,6 +163,7 @@ impl GpuBindings for MockGpu {
             arch: None,
             dialect: Dialect::CudaHip,
             is_rocm: false,
+            l2_size: None,
         })
     }
 

@@ -79,6 +79,9 @@ impl GpuBindings for Cuda {
         let mut mnr = 0;
         error::driver(cuDeviceGetAttribute(&mut mnr, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, device))?;
 
+        let mut l2 = 0;
+        error::driver(cuDeviceGetAttribute(&mut l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, device))?;
+
         Ok(DeviceProps {
             warp_size: Some(32),
             name: cname.to_str().unwrap().to_string(),
@@ -88,6 +91,7 @@ impl GpuBindings for Cuda {
             arch: Some(format!("sm_{mjr}{mnr}")),
             dialect: Dialect::CudaHip,
             is_rocm: false,
+            l2_size: (l2 > 0).then_some(l2 as usize),
         })
     }
 
@@ -509,6 +513,7 @@ mod raw {
     pub type CUdevice_attribute = c_uint;
 
     pub const CU_DEVICE_ATTRIBUTE_WARP_SIZE: u32 = 10;
+    pub const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE: u32 = 38;
     pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: u32 = 75;
     pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: u32 = 76;
     pub const CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED: u32 = 115;

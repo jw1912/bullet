@@ -1,10 +1,12 @@
+mod sparse_bwd;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::{self, Write},
 };
 
 use bullet_compiler::{
-    ir::{IR, IRError, NodeId, TypeSystem},
+    ir::{IR, IRError, NodeId, OpId, TypeSystem},
     tensor::{
         DType, DValue, IRTrace, Size, TType,
         operation::{CABinary, SparseMatmul, Unary},
@@ -15,6 +17,7 @@ use crate::{
     kernel::KernelSrc,
     pointwise::{
         operations::{MemIO, PType, PointwiseOp},
+        sparse::{SortedTerm, SparseMatmulBwdSorted},
         write::{code_str, half_conversions, tystr},
     },
     runtime::{DeviceProps, Dialect, Dim3},
@@ -327,6 +330,27 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid, gradients], op).map(|_| ())
     }
 
+    /// Accumulate a term of `bwd` into `weights`. All terms
+    /// must be added, and to at most one `bwd` per kernel.
+    pub(super) fn sparse_matmul_bwd_sorted(
+        &mut self,
+        weights: NodeId,
+        [pairs, counts]: [NodeId; 2],
+        gradients: NodeId,
+        bwd: &SparseMatmulBwdSorted,
+        term: SortedTerm,
+    ) -> Result<(), IRError> {
+        let op =
+            PointwiseOp::SpMMTSorted { sort: bwd.sort(), rows: bwd.rows().get(), stride: bwd.stride().get(), term };
+
+        self.ir.add_op([weights, pairs, counts, gradients], op)?;
+        self.needs_zero.insert(weights);
+        self.read_from.insert(pairs);
+        self.read_from.insert(counts);
+        self.written_to.insert(weights);
+        Ok(())
+    }
+
     pub fn eliminate_common_subexprs(&mut self) -> Result<(), IRTrace> {
         let mut seen: BTreeMap<Vec<NodeId>, Vec<(PointwiseOp, Vec<NodeId>)>> = BTreeMap::new();
 
@@ -354,21 +378,43 @@ impl PointwiseIR {
     }
 
     pub fn source_code(&self, kernel_name: &str, props: &DeviceProps) -> Result<String, fmt::Error> {
-        let name = |id: NodeId| format!("n{}", id.inner());
+        let code = self.body_code(props, |_, _| None)?;
+        let mut src = self.signature(kernel_name, props)?;
+
+        for line in code.lines() {
+            writeln!(&mut src, "    {line}")?;
+        }
+
+        writeln!(&mut src, "}}")?;
+
+        Ok(src)
+    }
+
+    fn var_name(id: NodeId) -> String {
+        format!("n{}", id.inner())
+    }
+
+    /// Code for each op, where `special` may override the default for some of them
+    fn body_code(
+        &self,
+        props: &DeviceProps,
+        mut special: impl FnMut(OpId, &PointwiseOp) -> Option<String>,
+    ) -> Result<String, fmt::Error> {
         let mut code = String::new();
 
         for op_id in self.ir.topo_order_ops().unwrap() {
             let op = self.ir.op(op_id).unwrap();
 
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
-                let mut src = code_str(*op.data(), self.size, props).unwrap();
+                let mut src =
+                    special(op_id, op.data()).unwrap_or_else(|| code_str(*op.data(), self.size, props).unwrap());
 
                 for (i, &id) in op.inputs().iter().enumerate() {
-                    src = src.replace(&format!("IN{}", i + 1), &name(id));
+                    src = src.replace(&format!("IN{}", i + 1), &Self::var_name(id));
                 }
 
                 for (i, &id) in op.outputs().iter().enumerate() {
-                    src = src.replace(&format!("OUT{}", i + 1), &name(id));
+                    src = src.replace(&format!("OUT{}", i + 1), &Self::var_name(id));
                 }
 
                 src = src.replace("UNIQ", &format!("uniq_{}_", op_id.inner()));
@@ -377,6 +423,12 @@ impl PointwiseIR {
             }
         }
 
+        Ok(code)
+    }
+
+    /// Everything up to and including the opening brace of the kernel
+    fn signature(&self, kernel_name: &str, props: &DeviceProps) -> Result<String, fmt::Error> {
+        let name = Self::var_name;
         let mut src = String::new();
 
         let uses_half = self.ir.operations().any(|op| match *op.data() {
@@ -424,12 +476,6 @@ impl PointwiseIR {
 
         writeln!(&mut src, ") {{")?;
 
-        for line in code.lines() {
-            writeln!(&mut src, "    {line}")?;
-        }
-
-        writeln!(&mut src, "}}")?;
-
         Ok(src)
     }
 
@@ -452,6 +498,9 @@ impl PointwiseIR {
                 P::SpMMT { nnz, ty, .. } => {
                     cost += estcost(nnz * ty.bytes(), 0);
                 }
+                P::SpMMTSorted { sort, .. } => {
+                    cost += estcost(sort.nnz().get() * DType::F32.bytes(), 0);
+                }
                 P::Unary { .. }
                 | P::Binary { .. }
                 | P::Power { .. }
@@ -471,6 +520,31 @@ impl PointwiseIR {
     ///
     /// User must ensure same invariants as KernelSrc hold
     pub unsafe fn lower(&self, name: String, props: &DeviceProps) -> Result<KernelSrc, IRError> {
+        if self.has_sorted_bwd() {
+            return unsafe { self.lower_sorted_bwd(name, props) };
+        }
+
+        let KernelArgs { inputs, outputs, arg_order, requires_zero } = self.kernel_args()?;
+
+        let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
+        let total = self.size.get();
+
+        unsafe {
+            Ok(KernelSrc::new(
+                inputs,
+                outputs,
+                name,
+                source,
+                arg_order,
+                requires_zero,
+                Dim3 { x: total.div_ceil(Self::BLOCK_SIZE).try_into().unwrap(), y: 1, z: 1 },
+                Self::BLOCK_SIZE as u32,
+                0,
+            ))
+        }
+    }
+
+    fn kernel_args(&self) -> Result<KernelArgs, IRError> {
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();
         let mut arg_order = Vec::new();
@@ -498,23 +572,15 @@ impl PointwiseIR {
             }
         }
 
-        let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
-        let total = self.size.get();
-
-        unsafe {
-            Ok(KernelSrc::new(
-                inputs,
-                outputs,
-                name,
-                source,
-                arg_order,
-                requires_zero,
-                Dim3 { x: total.div_ceil(Self::BLOCK_SIZE).try_into().unwrap(), y: 1, z: 1 },
-                Self::BLOCK_SIZE as u32,
-                0,
-            ))
-        }
+        Ok(KernelArgs { inputs, outputs, arg_order, requires_zero })
     }
+}
+
+struct KernelArgs {
+    inputs: Vec<TType>,
+    outputs: Vec<TType>,
+    arg_order: Vec<(usize, bool)>,
+    requires_zero: BTreeSet<usize>,
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]

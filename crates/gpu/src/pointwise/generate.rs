@@ -10,13 +10,14 @@ use bullet_compiler::tensor::{
 
 use crate::runtime::DeviceProps;
 
-use super::{PointwiseBuf, PointwiseBuilder, PointwiseIR};
+use super::{PointwiseBuf, PointwiseBuilder, PointwiseIR, sparse::SparseMatmulBwdSorted};
 
 pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(PointwiseIR, bool)>, IRTrace> {
     let ir = sub.internal_graph();
 
     let mut size = None;
     let mut p2size = 2;
+    let mut has_sorted_bwd = false;
 
     for op in ir.ordered_operations()? {
         let data = op.data();
@@ -66,6 +67,20 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (bwd.batch() * bwd.rows(), Size::from(1))
+        } else if let Some(bwd) = data.downcast::<SparseMatmulBwdSorted>() {
+            // the whole kernel gets laid out around it, so there can only be one
+            if has_sorted_bwd || !ir.is_output(op.outputs()[0]) {
+                return Ok(None);
+            }
+
+            for &input in &op.inputs()[bwd.terms().len()..] {
+                if !ir.is_input(input)? {
+                    return Ok(None);
+                }
+            }
+
+            has_sorted_bwd = true;
+            (bwd.sort().batch() * bwd.rows(), Size::from(1))
         } else if let Some(pad) = data.downcast::<PadAcrossDimension>() {
             if !ir.is_input(op.inputs()[0])? {
                 return Ok(None);
@@ -122,7 +137,10 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
     // each row of the gradients is accumulated into different weights, so
     // this keeps the set of weights being updated at any one time small
-    if let Some(bwd) = ir.operations().iter().find_map(|op| op.data().downcast::<SparseMatmulBwdMulti>()) {
+    // (sorted backwards passes instead choose their own launch order)
+    if !has_sorted_bwd
+        && let Some(bwd) = ir.operations().iter().find_map(|op| op.data().downcast::<SparseMatmulBwdMulti>())
+    {
         builder.launch_by_rows(bwd.rows().get());
     }
 
@@ -203,6 +221,19 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
                 let indices = *inp_buf_map.get(&inputs[1]).unwrap();
                 let Some(gradients) = get_val(inputs[0], &mapping)? else { return Ok(None) };
                 weights.sparse_matmul_bwd(indices, gradients, this_bwd.0);
+            }
+
+            handled_writes.insert(out);
+        } else if let Some(bwd) = data.downcast::<SparseMatmulBwdSorted>() {
+            let out = op.outputs()[0];
+            let weights = *out_buf_map.get(&out).unwrap();
+
+            let (gradients, sorted) = op.inputs().split_at(bwd.terms().len());
+            let sorted = [sorted[0], sorted[1]].map(|input| *inp_buf_map.get(&input).unwrap());
+
+            for (&term, &gradients) in bwd.terms().iter().zip(gradients) {
+                let Some(gradients) = get_val(gradients, &mapping)? else { return Ok(None) };
+                weights.sparse_matmul_bwd_sorted(sorted, gradients, bwd, term);
             }
 
             handled_writes.insert(out);
