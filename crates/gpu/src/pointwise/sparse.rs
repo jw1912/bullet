@@ -523,7 +523,7 @@ mod tests {
         let main = main.unwrap();
         assert_eq!(main.gdim, Dim3 { x: 3, y: 16, z: 1 });
 
-        // which is laid out by (position, row), so must not have its launch order changed
+        // which is laid out by (position, row), rather than splitting up the usual thread ID
         assert!(main.source.contains("= tid;") && !main.source.contains(" / n"));
         assert!(main.source.contains("sum0 += n"), "bias not summed before the atomic");
     }
@@ -588,7 +588,7 @@ mod tests {
             runtime::{Device, cuda::Cuda},
         };
 
-        // respectively: small, enough rows that the default lowering would change the launch order,
+        // respectively: small, more rows than fit in a single block,
         // and more features than the sort has counters with weights larger than the L2 of most GPUs
         for (rows, cols) in [(64, 40), (512, 40), (64, 100_000)] {
             let (ir, inputs) = example(rows, cols);

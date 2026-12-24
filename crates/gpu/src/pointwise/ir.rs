@@ -44,9 +44,6 @@ pub struct PointwiseIR {
 }
 
 impl PointwiseIR {
-    /// Number of threads in each block (or threadgroup)
-    pub const BLOCK_SIZE: usize = 256;
-
     pub fn new(size: Size) -> Result<Self, IRError> {
         let mut ir = IR::default();
 
@@ -69,17 +66,6 @@ impl PointwiseIR {
 
     pub fn tid(&self) -> NodeId {
         self.tid
-    }
-
-    /// Use a different node as the thread ID from now on, which must
-    /// still take each value in `0..size` on exactly one thread
-    pub fn set_tid(&mut self, tid: NodeId) -> Result<(), IRError> {
-        let PType::Variable { ty: DType::I32, p2size: 0 } = self.ir.node(tid)?.ty() else {
-            return Err("Only scalar integers allowed as thread ID!".into());
-        };
-
-        self.tid = tid;
-        Ok(())
     }
 
     /// Number of threads this kernel is launched with
@@ -551,8 +537,8 @@ impl PointwiseIR {
         let (gdim, bdim) = match &self.sorted_bwd {
             Some((bwd, _)) => bwd.dims(),
             None => {
-                let blocks = self.size.get().div_ceil(Self::BLOCK_SIZE);
-                (Dim3 { x: blocks.try_into().unwrap(), y: 1, z: 1 }, Self::BLOCK_SIZE as u32)
+                let blocks = self.size.get().div_ceil(256);
+                (Dim3 { x: blocks.try_into().unwrap(), y: 1, z: 1 }, 256)
             }
         };
 
