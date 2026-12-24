@@ -83,6 +83,28 @@ impl PointwiseBuilder {
         PointwiseNode { builder: self, node: self.ir().tid() }
     }
 
+    /// Treating the threads as a `[size / rows, rows]` matrix, launch blocks in order of
+    /// which rows they cover, rather than covering all rows of each column in turn.
+    ///
+    /// Launch order is only a hint, but blocks running at the same time are then likely
+    /// to share rows. This does nothing if blocks don't evenly divide the rows.
+    pub fn launch_by_rows(&self, rows: usize) {
+        const BLOCK: usize = PointwiseIR::BLOCK_SIZE;
+        let size = self.size().get();
+        assert!(size.is_multiple_of(rows));
+
+        if rows > BLOCK && rows.is_multiple_of(BLOCK) {
+            let [block_size, cols, row_blocks] = [BLOCK, size / rows, rows / BLOCK].map(|x| i32::try_from(x).unwrap());
+
+            // transpose the order of blocks, keeping the threads within them contiguous
+            let (block, thread) = self.tid().div_rem(block_size);
+            let (row_block, col) = block.div_rem(cols);
+            let tid = (col * row_blocks + row_block) * block_size + thread;
+
+            self.ir().set_tid(tid.node()).unwrap();
+        }
+    }
+
     /// New kernel argument, which becomes an input or an output of the kernel
     /// depending on whether it is read from or written to
     pub fn new_buffer(&'_ self, ty: TType) -> PointwiseBuf<'_> {

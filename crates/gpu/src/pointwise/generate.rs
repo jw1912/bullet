@@ -120,6 +120,12 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
     let builder = PointwiseBuilder::new(size / p2actual.into());
 
+    // each row of the gradients is accumulated into different weights, so
+    // this keeps the set of weights being updated at any one time small
+    if let Some(bwd) = ir.operations().iter().find_map(|op| op.data().downcast::<SparseMatmulBwdMulti>()) {
+        builder.launch_by_rows(bwd.rows().get());
+    }
+
     let inp_buf_map: BTreeMap<_, _> =
         sub.internal_inputs().iter().map(|&i| (i, builder.new_buffer(ir.get_node(i).unwrap().ty()))).collect();
 
@@ -303,7 +309,7 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 mod tests {
     use bullet_compiler::tensor::{
         DType, IRBuilder,
-        operation::{SparseMatmul, SubGraph},
+        operation::{SparseMatmul, SparseMatmulBwdMulti, SubGraph},
     };
 
     use crate::runtime::{DeviceProps, Dialect};
@@ -316,7 +322,7 @@ mod tests {
         runtime::{Device, Gpu},
     };
     #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
-    use bullet_compiler::tensor::{DValue, IRTrace, TValue};
+    use bullet_compiler::tensor::{DValue, IRTrace, OpType, TValue};
 
     fn props() -> DeviceProps {
         DeviceProps::testing(Dialect::CudaHip, Some(32), false)
@@ -420,6 +426,59 @@ mod tests {
         assert!(!emitted(256, Some(32), false), "not a ROCm builtin");
         assert!(!emitted(256, None, true), "wave size unknown");
         assert!(!emitted(32, Some(32), true), "index not uniform across the wave");
+    }
+
+    fn sparse_matmul_bwd_subgraph(batch: usize, rows: usize) -> SubGraph {
+        let matmul = SparseMatmul::new(DType::F32, batch, rows, 8usize, rows, 0, 2usize).unwrap();
+
+        let b = IRBuilder::default();
+        let g = b.add_input(batch * rows, DType::F32);
+        let i = b.add_input(batch * 2, DType::I32);
+        let out = b.add_op([g, i], SparseMatmulBwdMulti::new(matmul.invert())).unwrap()[0];
+
+        SubGraph::new(b.build([out]), vec![g.node(), i.node()], vec![out.node()]).unwrap()
+    }
+
+    /// Blocks are only reordered when there are multiple whole blocks of rows,
+    /// regardless of what device the kernel is for.
+    #[test]
+    fn sparse_matmul_bwd_launch_order() {
+        for (dialect, is_rocm) in [(Dialect::CudaHip, false), (Dialect::CudaHip, true), (Dialect::Msl, false)] {
+            let reordered = |rows: usize| {
+                let props = DeviceProps::testing(dialect, Some(32), is_rocm);
+                let ir = super::generate(&sparse_matmul_bwd_subgraph(4, rows), &props).unwrap().unwrap().0;
+                ir.tid() != super::PointwiseBuilder::new(4 * rows).tid().node()
+            };
+
+            assert!(reordered(512));
+            assert!(reordered(768));
+            assert!(!reordered(256), "only one block of rows");
+            assert!(!reordered(384), "not a whole number of blocks");
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
+    fn sparse_matmul_bwd<G: Gpu>(rows: usize) -> Result<(), G::Error> {
+        let device = Device::<G>::new(0)?;
+        let stream = device.new_stream()?;
+
+        let batch = 4;
+        let sub = sparse_matmul_bwd_subgraph(batch, rows);
+        let ir = super::generate(&sub, device.props()).unwrap().unwrap().0;
+        let kernel = unsafe { ir.lower("spmm_bwd".to_string(), device.props()) }.unwrap().compile(device.clone())?;
+
+        // small integers, so that the order they are summed in doesn't matter
+        let grads = TValue::F32((0..batch * rows).map(|i| (i % 1021) as f32).collect());
+        let indices = TValue::I32(vec![0, 3, 3, -1, 7, 0, 5, 3]);
+        let mut expected = TValue::zeros(DType::F32, 8 * rows);
+        assert!(sub.evaluate(vec![&grads, &indices], vec![&mut expected]));
+
+        let inputs = vec![Buffer::from_host(&device, &grads)?, Buffer::from_host(&device, &indices)?];
+        let output = Buffer::zeroed(&device, DType::F32, 8 * rows)?;
+        kernel.execute(stream, inputs, vec![output.clone()])?.value()?;
+        assert_eq!(output.to_host()?, expected);
+
+        Ok(())
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
@@ -552,6 +611,12 @@ mod tests {
         use crate::runtime::cuda::{Cuda, CudaError};
 
         #[test]
+        fn sparse_matmul_bwd() -> Result<(), CudaError> {
+            super::sparse_matmul_bwd::<Cuda>(384)?;
+            super::sparse_matmul_bwd::<Cuda>(768)
+        }
+
+        #[test]
         fn axby() -> Result<(), CudaError> {
             super::axby::<Cuda>()
         }
@@ -576,6 +641,12 @@ mod tests {
         use crate::runtime::rocm::{ROCm, ROCmError};
 
         #[test]
+        fn sparse_matmul_bwd() -> Result<(), ROCmError> {
+            super::sparse_matmul_bwd::<ROCm>(384)?;
+            super::sparse_matmul_bwd::<ROCm>(768)
+        }
+
+        #[test]
         fn axby() -> Result<(), ROCmError> {
             super::axby::<ROCm>()
         }
@@ -598,6 +669,12 @@ mod tests {
     #[cfg(feature = "metal")]
     mod metal {
         use crate::runtime::metal::{Metal, MetalError};
+
+        #[test]
+        fn sparse_matmul_bwd() -> Result<(), MetalError> {
+            super::sparse_matmul_bwd::<Metal>(384)?;
+            super::sparse_matmul_bwd::<Metal>(768)
+        }
 
         #[test]
         fn axby() -> Result<(), MetalError> {
