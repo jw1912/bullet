@@ -336,16 +336,13 @@ impl OpType for SparseMatmulBwdSorted {
 }
 
 /// Split [`SparseMatmulBwdMulti`] into [`SortSparseIndices`] and [`SparseMatmulBwdSorted`]
-/// where supported. Set `BULLET_SPARSE_BWD=0` to disable this.
+/// where supported.
 #[derive(Clone, Debug)]
 pub struct SplitSparseMatmulBwd(pub(crate) DeviceProps);
 
 impl IRTransform for SplitSparseMatmulBwd {
     fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
-        if self.0.dialect() != Dialect::CudaHip
-            || self.0.is_rocm()
-            || std::env::var("BULLET_SPARSE_BWD").is_ok_and(|v| v == "0")
-        {
+        if self.0.dialect() != Dialect::CudaHip || self.0.is_rocm() {
             return Ok(());
         }
 
