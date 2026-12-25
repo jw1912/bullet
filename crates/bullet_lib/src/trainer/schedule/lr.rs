@@ -183,7 +183,7 @@ impl<LR: LrScheduler> LrScheduler for Warmup<LR> {
         // warmup.
         if superbatch == 1 && batch < self.warmup_batches {
             // linearly interpolate up from base_lr / warmup_batches
-            base_lr / (self.warmup_batches - batch) as f32
+            base_lr * ((batch + 1) as f32 / self.warmup_batches as f32)
         } else {
             base_lr
         }
