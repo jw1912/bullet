@@ -61,7 +61,7 @@ impl<WDL: WdlScheduler> WdlScheduler for Warmup<WDL> {
         // warmup.
         if superbatch == 1 && batch < self.warmup_batches {
             // linearly interpolate up from base_wdl / warmup_batches
-            base_wdl / (self.warmup_batches - batch) as f32
+            base_wdl * ((batch + 1) as f32 / self.warmup_batches as f32)
         } else {
             base_wdl
         }
