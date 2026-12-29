@@ -14,6 +14,7 @@ pub use index::{
     pad::PadAcrossDimension,
     select::{Select, SelectPad},
     slice::SliceAcrossDimension,
+    transpose::Transpose,
 };
 pub use linear::{
     matmul::{Matmul, MatrixLayout},

@@ -5,7 +5,7 @@ use bullet_compiler::tensor::{
     operation::{
         BroadcastAcrossDimension, CABinaryOp, GatherRows, GatherRowsBwd, PadAcrossDimension, Power,
         ReduceAcrossDimension, Reduction, ScalarConstant, Select, SelectPad, SliceAcrossDimension, SparseMatmul,
-        SparseMatmulBwdMulti, SubGraph, UnaryOp,
+        SparseMatmulBwdMulti, SubGraph, Transpose, UnaryOp,
     },
 };
 
@@ -107,6 +107,12 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (slice.output_size(), Size::from(1))
+        } else if let Some(transpose) = data.downcast::<Transpose>() {
+            if !ir.is_input(op.inputs()[0])? {
+                return Ok(None);
+            }
+
+            (transpose.rows * transpose.cols, Size::from(1))
         } else if let Some(select) = data.downcast::<Select>() {
             if !(ir.is_input(op.inputs()[0])? && ir.is_input(op.inputs()[1])?) {
                 return Ok(None);
@@ -294,6 +300,15 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let idx = (dimen * idx_outer + start + idx_slice) * inner + idx_inner;
 
             mapping.insert(op.outputs()[0], buf.read(idx, p2size));
+        } else if let Some(transpose) = data.downcast::<Transpose>() {
+            assert_eq!(p2size, 0);
+            let buf = *inp_buf_map.get(&op.inputs()[0]).unwrap();
+
+            let rows = i32::try_from(transpose.rows.get()).unwrap();
+            let cols = i32::try_from(transpose.cols.get()).unwrap();
+            let (row, col) = builder.tid().div_rem(cols);
+
+            mapping.insert(op.outputs()[0], buf.read(col * rows + row, p2size));
         } else if let Some(select) = data.downcast::<Select>() {
             assert_eq!(p2size, 0);
             let values = *inp_buf_map.get(&op.inputs()[0]).unwrap();
