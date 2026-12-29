@@ -1,0 +1,490 @@
+//! Rewrites of matmuls that produce (or are the gradient of) a single value per batch
+//! element into pointwise operations and sum reductions, so that they can be fused with
+//! the operations around them rather than going through a GEMM.
+//!
+//! These are only worthwhile where the reductions can be fused, see
+//! [`DeviceProps::supports_warp_sum`](crate::runtime::DeviceProps::supports_warp_sum).
+
+use bullet_compiler::{
+    ir::{NodeId, Op},
+    rewriterule,
+    tensor::{
+        DType, IRTrace, Tensor, TensorIR,
+        operation::{
+            BroadcastAcrossDimension, CABinary, CABinaryOp, GatherRows, GatherRowsBwd, Matmul, ReduceAcrossDimension,
+            Reduction, Select, SelectPad,
+        },
+        transform::{
+            IRTransform,
+            eliminate::EliminateUnusedOperations,
+            rewriterules::{RewritePass, RewriteRule},
+        },
+    },
+};
+
+use crate::runtime::CUDA_WARP_SIZE;
+
+/// Apply all rewrites in this module
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatmulToFusable;
+impl IRTransform for MatmulToFusable {
+    fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
+        ir.transform(RewritePass(SelectMatmulToGather))?;
+        ir.transform(RewritePass(SelectPadMatmulToWeightGrad))?;
+        ir.transform(RewritePass(SelectPadMatmulToInputGrad))?;
+        ir.transform(RewritePass(SelectPadReduceToGather))?;
+        ir.transform(RewritePass(MatmulToBroadcastReduce))?;
+        ir.transform(EliminateUnusedOperations)
+    }
+}
+
+// Rewrite 1xK @ KxN to broadcast, pointwise multiplication and reduction across K.
+//
+// With a col-major rhs this is the output of a single layer network, and with
+// a row-major rhs it is the gradient of the weights in that matmul.
+rewriterule! {
+    rulename MatmulToBroadcastReduce on ir
+    rewrites op (mm = [Matmul] (lhs) (rhs))
+    {
+        let k = mm.rhs.rows;
+        let n = mm.rhs.cols;
+
+        // the innermost dimension of the rhs, i.e. what each warp needs to lie within
+        let inner = if mm.rhs.col_mjr { k } else { n };
+
+        if mm.dtype == DType::F32
+            && mm.batch.get() == 1
+            && mm.lhs.rows.get() == 1
+            && inner.is_multiple_of(CUDA_WARP_SIZE.into())
+        {
+            let (lhs, rhs) = (lhs.id(), rhs.id());
+
+            let (lhs, reduce) = if mm.rhs.col_mjr {
+                let reduce = ReduceAcrossDimension::new(mm.dtype, [n, k], 1, Reduction::Sum)?;
+                (ir.add_broadcast(lhs, [k], 0, n)?, reduce)
+            } else {
+                let reduce = ReduceAcrossDimension::new(mm.dtype, [k, n], 0, Reduction::Sum)?;
+                (ir.add_broadcast(lhs, [k, 1.into()], 1, n)?, reduce)
+            };
+
+            let mul = ir.add_binary(lhs, rhs, CABinary::Mul)?;
+            ir.replace_operation(op.id(), [mul], reduce)?;
+            return Ok(true);
+        }
+    }
+}
+
+/// Rewrite selecting a single output of a matmul, i.e. output buckets, to instead gather
+/// the weights for that output. Looks through any biases and sums of matmuls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectMatmulToGather;
+impl RewriteRule for SelectMatmulToGather {
+    fn apply(&self, ir: &mut TensorIR, op: Op<Tensor>) -> Result<bool, IRTrace> {
+        let Some(&select) = op.data().downcast::<Select>() else { return Ok(false) };
+        let [values, indices] = op.inputs()[..] else { return Ok(false) };
+
+        if select.dtype != DType::F32 || select.inner != select.divisor {
+            return Ok(false);
+        }
+
+        if !matches!(gather_kind(ir, values, &select)?, Some(Gatherable::Matmul)) {
+            return Ok(false);
+        }
+
+        let gathered = gather(ir, values, indices, &select)?;
+        ir.swap_outputs(gathered, op.outputs()[0])?;
+        ir.remove_op(op.id())?;
+        Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gatherable {
+    Matmul,
+    BiasOnly,
+}
+
+/// Determine if `node` is made up of only sums of matmuls and biases, all of which
+/// are used for nothing else
+fn gather_kind(ir: &TensorIR, node: NodeId, select: &Select) -> Result<Option<Gatherable>, IRTrace> {
+    if ir.is_output(node) || ir.get_node(node)?.children() != 1 {
+        return Ok(None);
+    }
+
+    if let Some(mm) = ir.parent_op::<Matmul>(node)? {
+        let valid = mm.batch.get() == 1
+            && mm.lhs.col_mjr
+            && mm.rhs.col_mjr
+            && mm.lhs.rows == select.inner
+            && mm.rhs.cols == select.batch
+            && mm.lhs.cols.is_multiple_of(CUDA_WARP_SIZE.into());
+        Ok(valid.then_some(Gatherable::Matmul))
+    } else if let Some(bias) = ir.parent_op::<BroadcastAcrossDimension>(node)? {
+        let valid = bias.outer().get() == 1 && bias.inner() == select.inner && bias.repeats() == select.batch;
+        Ok(valid.then_some(Gatherable::BiasOnly))
+    } else if let Some(add) = ir.parent_op::<CABinaryOp>(node)?
+        && add.op() == CABinary::Add
+    {
+        let [lhs, rhs] = ir.get_op(ir.get_parent_op(node)?)?.inputs()[..] else { unreachable!() };
+        let (Some(lhs), Some(rhs)) = (gather_kind(ir, lhs, select)?, gather_kind(ir, rhs, select)?) else {
+            return Ok(None);
+        };
+
+        Ok(Some(if lhs == Gatherable::Matmul { lhs } else { rhs }))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Construct `select(node, indices)` for a `node` accepted by [`gather_kind`]
+fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> Result<NodeId, IRTrace> {
+    let Select { dtype, batch, inner: rows, .. } = *select;
+    let [lhs, rhs] = {
+        let inputs = ir.get_op(ir.get_parent_op(node)?)?.inputs();
+        [inputs[0], *inputs.last().unwrap()]
+    };
+
+    if let Some(&mm) = ir.parent_op::<Matmul>(node)? {
+        let cols = mm.lhs.cols;
+        let weights = ir.add_op([lhs, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
+        let mul = ir.add_binary(weights, rhs, CABinary::Mul)?;
+        Ok(ir.add_op([mul], ReduceAcrossDimension::new(dtype, [batch, cols], 1, Reduction::Sum))?[0])
+    } else if ir.parent_op::<BroadcastAcrossDimension>(node)?.is_some() {
+        let gather = GatherRows { dtype, batch, rows, cols: 1.into() };
+        Ok(ir.add_op([lhs, indices], Ok::<_, IRTrace>(gather))?[0])
+    } else {
+        let lhs = gather(ir, lhs, indices, select)?;
+        let rhs = gather(ir, rhs, indices, select)?;
+        ir.add_binary(lhs, rhs, CABinary::Add)
+    }
+}
+
+// Gradient of the weights of a matmul when a single output is selected
+rewriterule! {
+    rulename SelectPadMatmulToWeightGrad on ir
+    rewrites op (mm = [Matmul] (pad = [SelectPad] (grad) (indices)) (inputs))
+    {
+        let SelectPad { dtype, batch, inner: rows, divisor } = *pad;
+        let cols = mm.rhs.cols;
+
+        if dtype == DType::F32
+            && rows == divisor
+            && mm.batch.get() == 1
+            && mm.lhs.col_mjr
+            && !mm.rhs.col_mjr
+            && mm.lhs.rows == rows
+            && mm.lhs.cols == batch
+            && cols.is_multiple_of(CUDA_WARP_SIZE.into())
+        {
+            let (grad, indices, inputs) = (grad.id(), indices.id(), inputs.id());
+            let grad = ir.add_broadcast(grad, [batch, 1.into()], 1, cols)?;
+            let mul = ir.add_binary(grad, inputs, CABinary::Mul)?;
+            let bwd = GatherRowsBwd(GatherRows { dtype, batch, rows, cols });
+            ir.replace_operation(op.id(), [mul, indices], bwd)?;
+            return Ok(true);
+        }
+    }
+}
+
+// Gradient of the inputs of a matmul when a single output is selected
+rewriterule! {
+    rulename SelectPadMatmulToInputGrad on ir
+    rewrites op (mm = [Matmul] (weights) (pad = [SelectPad] (grad) (indices)))
+    {
+        let SelectPad { dtype, batch, inner: rows, divisor } = *pad;
+        let cols = mm.lhs.rows;
+
+        if dtype == DType::F32
+            && rows == divisor
+            && mm.batch.get() == 1
+            && !mm.lhs.col_mjr
+            && mm.rhs.col_mjr
+            && mm.rhs.rows == rows
+            && mm.rhs.cols == batch
+            && cols.is_multiple_of(CUDA_WARP_SIZE.into())
+        {
+            let (weights, grad, indices) = (weights.id(), grad.id(), indices.id());
+            let gather = GatherRows { dtype, batch, rows, cols };
+            let weights = ir.add_op([weights, indices], Ok::<_, IRTrace>(gather))?[0];
+            let grad = ir.add_broadcast(grad, [batch, 1.into()], 1, cols)?;
+            let mul = CABinaryOp::new(ir.get_node(grad)?.ty(), CABinary::Mul);
+            ir.replace_operation(op.id(), [weights, grad], mul)?;
+            return Ok(true);
+        }
+    }
+}
+
+// Gradient of the biases when a single output is selected
+rewriterule! {
+    rulename SelectPadReduceToGather on ir
+    rewrites op (reduce = [ReduceAcrossDimension] (pad = [SelectPad] (grad) (indices)))
+    {
+        let SelectPad { dtype, batch, inner: rows, divisor } = *pad;
+
+        if dtype == DType::F32
+            && rows == divisor
+            && reduce.reduction() == Reduction::Sum
+            && reduce.outer().get() == 1
+            && reduce.dimen() == batch
+            && reduce.inner() == rows
+        {
+            let (grad, indices) = (grad.id(), indices.id());
+            let bwd = GatherRowsBwd(GatherRows { dtype, batch, rows, cols: 1.into() });
+            ir.replace_operation(op.id(), [grad, indices], bwd)?;
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use bullet_compiler::{
+        model::ModelBuilder,
+        tensor::{
+            IRBuilder, OpType, TValue,
+            operation::MatrixLayout,
+            transform::{
+                autograd::{LowerForward, TakeGradient},
+                canonicalise::CanonicalisePass,
+                inline::InlineSubgraphs,
+            },
+        },
+    };
+
+    use crate::{
+        function::lower,
+        kernel::KernelSrc,
+        runtime::{DeviceProps, Dialect},
+    };
+
+    use super::*;
+
+    type Inputs = BTreeMap<NodeId, TValue>;
+
+    const BATCH: usize = 64;
+
+    /// Loss and gradients of a dual perspective `(inputs -> hl)x2 -> buckets` network,
+    /// with output bucket selection if `buckets > 1`
+    fn network(hl: usize, buckets: usize) -> Result<(TensorIR, Inputs), IRTrace> {
+        const INPUTS: usize = 24;
+        const NNZ: usize = 4;
+
+        let builder = ModelBuilder::default();
+        let stm = builder.new_sparse_input("stm", (INPUTS, 1), NNZ);
+        let ntm = builder.new_sparse_input("ntm", (INPUTS, 1), NNZ);
+        let idx = builder.new_sparse_input("buckets", (buckets, 1), 1);
+        let targets = builder.new_dense_input("targets", (1, 1));
+
+        let l0 = builder.new_affine("l0", INPUTS, hl);
+        let l1 = builder.new_affine("l1", 2 * hl, buckets);
+        let out = l1.forward(l0.forward(stm).screlu().concat(l0.forward(ntm).screlu()));
+        let out = if buckets > 1 { out.select(idx) } else { out };
+        let loss = out.sigmoid().squared_error(targets).reduce_sum_batch();
+
+        let model = builder.inner();
+        let (mut ir, map) = model.lower(BATCH)?;
+
+        let loss = map[&loss.node()];
+        ir.register_output(loss);
+        ir.optimise()?;
+        ir.transform(CanonicalisePass::peephole_activations())?;
+
+        let grad = ir.add_const(TValue::F32(vec![1.0]));
+        let (transform, grads) = TakeGradient::new(ir.get_parent_op(loss)?, [grad]);
+        ir.transform(transform)?;
+
+        let mut inputs = Inputs::new();
+
+        for (i, id) in model.weights().keys().enumerate() {
+            let weight = map[id];
+            ir.register_output(grads.borrow()[&weight]);
+            let size = ir.get_node(weight)?.ty().size().get();
+            inputs.insert(weight, TValue::F32((0..size).map(|x| ((x * 7 + i) % 13) as f32 / 24.0 - 0.2).collect()));
+        }
+
+        for (nodes, nnz, max) in [(stm, NNZ, INPUTS), (ntm, NNZ, INPUTS), (idx, 1, buckets)] {
+            let seed = nodes.node().inner();
+            let values = (0..BATCH * nnz).map(|i| ((i * 5 + i / 7 + seed) % max) as i32).collect();
+            inputs.insert(map[&nodes.node()], TValue::I32(values));
+        }
+
+        inputs.insert(map[&targets.node()], TValue::F32((0..BATCH).map(|i| (i % 5) as f32 / 4.0).collect()));
+
+        ir.transform(LowerForward)?;
+        ir.transform(InlineSubgraphs)?;
+        ir.optimise()?;
+
+        inputs.retain(|&id, _| ir.get_node(id).is_ok());
+
+        Ok((ir, inputs))
+    }
+
+    fn assert_close(actual: &TValue, expected: &TValue, label: &str) {
+        let (TValue::F32(actual), TValue::F32(expected)) = (actual, expected) else { panic!("{label}") };
+        assert_eq!(actual.len(), expected.len(), "{label}");
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert!((a - b).abs() <= 1e-5 + 1e-4 * b.abs(), "{label} [{i}]: {a} != {b}");
+        }
+    }
+
+    fn cuda() -> DeviceProps {
+        DeviceProps::testing(Dialect::CudaHip, Some(32), false)
+    }
+
+    fn count<T: OpType>(ir: &TensorIR) -> usize {
+        ir.operations().iter().filter(|op| op.data().downcast::<T>().is_some()).count()
+    }
+
+    /// The rewrites preserve the loss and all gradients, and remove all matmuls
+    /// if the hidden layer size allows for it
+    fn check_rewrites(hl: usize, buckets: usize, rewritten: bool) -> Result<(), IRTrace> {
+        let (mut ir, inputs) = network(hl, buckets)?;
+        let expected = ir.evaluate(inputs.clone())?.unwrap();
+        let matmuls = count::<Matmul>(&ir);
+        assert_eq!(count::<Select>(&ir), usize::from(buckets > 1));
+
+        ir.transform(MatmulToFusable)?;
+        ir.check_valid()?;
+
+        assert_eq!(count::<Matmul>(&ir), if rewritten { 0 } else { matmuls });
+        assert_eq!(count::<Select>(&ir), usize::from(buckets > 1 && !rewritten));
+
+        for (id, actual) in ir.evaluate(inputs)?.unwrap() {
+            assert_close(&actual, &expected[&id], &format!("hl={hl} buckets={buckets} {id:?}"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_output() -> Result<(), IRTrace> {
+        // the gradient of the hidden layer is Mx1 @ 1xN, which `MatmulToBroadcastMul` handles
+        let (mut ir, inputs) = network(32, 1)?;
+        let expected = ir.evaluate(inputs.clone())?.unwrap();
+        ir.transform(MatmulToFusable)?;
+        ir.check_valid()?;
+        assert!(
+            ir.operations().iter().all(|op| op.data().downcast::<Matmul>().is_none_or(|mm| mm.lhs.cols.get() == 1))
+        );
+
+        for (id, actual) in ir.evaluate(inputs)?.unwrap() {
+            assert_close(&actual, &expected[&id], &format!("{id:?}"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn output_buckets() -> Result<(), IRTrace> {
+        check_rewrites(32, 8, true)
+    }
+
+    #[test]
+    fn output_buckets_unaligned() -> Result<(), IRTrace> {
+        check_rewrites(24, 8, false)
+    }
+
+    /// If all outputs are needed then the matmul has to be done anyway
+    #[test]
+    fn select_of_shared_matmul_is_kept() -> Result<(), IRTrace> {
+        let layout = |rows: usize, cols: usize| MatrixLayout { rows: rows.into(), cols: cols.into(), col_mjr: true };
+
+        for shared in [false, true] {
+            let builder = IRBuilder::default();
+            let weights = builder.add_input(8 * 32, DType::F32);
+            let inputs = builder.add_input(32 * BATCH, DType::F32);
+            let indices = builder.add_input(BATCH, DType::I32);
+            let mm = Matmul::new(DType::F32, 1, layout(8, 32), layout(32, BATCH))?;
+            let mm = builder.add_op([weights, inputs], mm)?[0];
+            let select = Select { dtype: DType::F32, batch: BATCH.into(), inner: 8.into(), divisor: 8.into() };
+            let out = builder.add_op([mm, indices], select)?[0];
+
+            let mut ir = if shared { builder.build([out, mm]) } else { builder.build([out]) };
+            ir.transform(MatmulToFusable)?;
+            assert_eq!(count::<Select>(&ir), usize::from(shared));
+            assert_eq!(count::<Matmul>(&ir), usize::from(shared));
+        }
+
+        Ok(())
+    }
+
+    /// The output layer should end up in the same vectorised kernel as the accumulators
+    fn check_fuses(buckets: usize) -> Result<(), IRTrace> {
+        let (mut ir, _) = network(128, buckets)?;
+        lower(&mut ir, &cuda())?;
+        assert_eq!(count::<Matmul>(&ir), 0);
+
+        let is_forward = |src: &str| src.contains("reinterpret_cast<float4*>") && src.matches("__shfl").count() == 2;
+        let kernels =
+            ir.operations().iter().filter_map(|op| op.data().downcast::<KernelSrc>().cloned()).collect::<Vec<_>>();
+        assert_eq!(kernels.iter().filter(|kernel| is_forward(&kernel.source)).count(), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn single_output_fuses() -> Result<(), IRTrace> {
+        check_fuses(1)
+    }
+
+    #[test]
+    fn output_buckets_fuse() -> Result<(), IRTrace> {
+        check_fuses(8)
+    }
+
+    #[test]
+    fn only_applies_on_cuda() -> Result<(), IRTrace> {
+        for props in [
+            DeviceProps::testing(Dialect::CudaHip, Some(32), true),
+            DeviceProps::testing(Dialect::CudaHip, None, false),
+            DeviceProps::testing(Dialect::Msl, Some(32), false),
+        ] {
+            let (mut ir, _) = network(32, 8)?;
+            lower(&mut ir, &props)?;
+            assert!(count::<Matmul>(&ir) > 0, "{props:?}");
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_device() -> Result<(), crate::runtime::cuda::CudaError> {
+        use crate::{
+            buffer::Buffer,
+            function::Function,
+            runtime::{Device, cuda::Cuda},
+        };
+
+        let device = Device::<Cuda>::new(0)?;
+        let stream = device.new_stream()?;
+
+        // reductions are over 1, 2, and 4 element vectors respectively
+        for hl in [32, 64, 128, 256] {
+            for buckets in [1, 8] {
+                let (ir, inputs) = network(hl, buckets).unwrap();
+                let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
+
+                let mut bufs = BTreeMap::new();
+                for (id, value) in inputs {
+                    bufs.insert(id, Buffer::from_host(&device, &value)?);
+                }
+                for (&id, value) in &expected {
+                    bufs.insert(id, Buffer::zeroed(&device, value.dtype(), value.size())?);
+                }
+
+                let mut func = Function::new(device.clone(), ir).unwrap();
+                func.prealloc()?;
+                func.execute(stream.clone(), &bufs)?.value()?;
+
+                for (id, value) in expected {
+                    assert_close(&bufs[&id].to_host()?, &value, &format!("hl={hl} buckets={buckets} {id:?}"));
+                }
+            }
+        }
+
+        Ok(())
+    }
+}

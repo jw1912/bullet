@@ -21,7 +21,7 @@ use std::{
     },
 };
 
-pub use bindings::{DeviceProps, Dim3, GemmConfig};
+pub use bindings::{CUDA_WARP_SIZE, DeviceProps, Dim3, GemmConfig};
 pub use dialect::Dialect;
 
 /// Marker trait for the CUDA and ROCm runtimes to implement

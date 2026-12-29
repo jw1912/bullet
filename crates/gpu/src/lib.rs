@@ -5,6 +5,7 @@ pub mod function;
 pub mod graph;
 pub mod kernel;
 pub mod pointwise;
+mod rewrites;
 pub mod runtime;
 
 #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
