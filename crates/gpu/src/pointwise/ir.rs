@@ -15,6 +15,7 @@ use crate::{
     kernel::KernelSrc,
     pointwise::{
         operations::{MemIO, PType, PointwiseOp},
+        sparse::SparseMatmulBwdSorted,
         write::{code_str, half_conversions, tystr},
     },
     runtime::{DeviceProps, Dialect, Dim3},
@@ -36,6 +37,10 @@ pub struct PointwiseIR {
     read_from: BTreeSet<NodeId>,
     written_to: BTreeSet<NodeId>,
     needs_zero: BTreeSet<NodeId>,
+    /// The kernel is laid out around this if present, alongside its `[weights, pairs, counts]`
+    sorted_bwd: Option<(SparseMatmulBwdSorted, [NodeId; 3])>,
+    /// Destinations of each `SumRows`
+    row_sums: Vec<NodeId>,
 }
 
 impl PointwiseIR {
@@ -54,6 +59,8 @@ impl PointwiseIR {
             read_from: BTreeSet::new(),
             written_to: BTreeSet::new(),
             needs_zero: BTreeSet::new(),
+            sorted_bwd: None,
+            row_sums: Vec::new(),
         })
     }
 
@@ -313,6 +320,38 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid, gradients], op).map(|_| ())
     }
 
+    /// `sorted` are the outputs of `SortSparseIndices`
+    pub fn sparse_matmul_bwd_sorted(
+        &mut self,
+        weights: NodeId,
+        sorted: [NodeId; 2],
+        gradients: &[NodeId],
+        bwd: SparseMatmulBwdSorted,
+    ) -> Result<(), IRError> {
+        if self.sorted_bwd.is_some() {
+            return Err("Kernels can only be laid out around one sparse backward!".into());
+        }
+
+        for (i, &gradient) in gradients.iter().enumerate() {
+            self.ir.add_op([gradient], PointwiseOp::Stage(i))?;
+        }
+
+        self.needs_zero.insert(weights);
+        self.written_to.insert(weights);
+        self.read_from.extend(sorted);
+        self.sorted_bwd = Some((bwd, [weights, sorted[0], sorted[1]]));
+        Ok(())
+    }
+
+    /// Accumulate `value` into `buf[row]`, only in kernels with a `SparseMatmulBwdSorted`
+    pub fn sum_rows(&mut self, buf: NodeId, value: NodeId) -> Result<(), IRError> {
+        self.ir.add_op([value], PointwiseOp::SumRows(self.row_sums.len()))?;
+        self.row_sums.push(buf);
+        self.needs_zero.insert(buf);
+        self.written_to.insert(buf);
+        Ok(())
+    }
+
     pub fn eliminate_common_subexprs(&mut self) -> Result<(), IRTrace> {
         let mut seen: BTreeMap<Vec<NodeId>, Vec<(PointwiseOp, Vec<NodeId>)>> = BTreeMap::new();
 
@@ -347,7 +386,10 @@ impl PointwiseIR {
             let op = self.ir.op(op_id).unwrap();
 
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
-                let mut src = code_str(*op.data(), self.size, props).unwrap();
+                let mut src = match op.data() {
+                    PointwiseOp::ThreadId if self.sorted_bwd.is_some() => "const int OUT1 = tid;".to_string(),
+                    &data => code_str(data, self.size, props).unwrap(),
+                };
 
                 for (i, &id) in op.inputs().iter().enumerate() {
                     src = src.replace(&format!("IN{}", i + 1), &name(id));
@@ -361,6 +403,11 @@ impl PointwiseIR {
 
                 writeln!(&mut code, "{src}")?;
             }
+        }
+
+        if let Some((bwd, bufs)) = &self.sorted_bwd {
+            let sums = self.row_sums.iter().map(|&buf| name(buf)).collect::<Vec<_>>();
+            code = bwd.wrap_body(&code, bufs.map(name), &sums);
         }
 
         let mut src = String::new();
@@ -438,7 +485,9 @@ impl PointwiseIR {
                 P::SpMMT { nnz, ty, .. } => {
                     cost += estcost(nnz * ty.bytes(), 0);
                 }
-                P::Unary { .. }
+                P::Stage(_)
+                | P::SumRows(_)
+                | P::Unary { .. }
                 | P::Binary { .. }
                 | P::Power { .. }
                 | P::ThreadId
@@ -485,21 +534,15 @@ impl PointwiseIR {
         }
 
         let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
-        let total = self.size.get();
+        let (gdim, bdim) = match &self.sorted_bwd {
+            Some((bwd, _)) => bwd.dims(),
+            None => {
+                let blocks = self.size.get().div_ceil(256);
+                (Dim3 { x: blocks.try_into().unwrap(), y: 1, z: 1 }, 256)
+            }
+        };
 
-        unsafe {
-            Ok(KernelSrc::new(
-                inputs,
-                outputs,
-                name,
-                source,
-                arg_order,
-                requires_zero,
-                Dim3 { x: total.div_ceil(256).try_into().unwrap(), y: 1, z: 1 },
-                256,
-                0,
-            ))
-        }
+        unsafe { Ok(KernelSrc::new(inputs, outputs, name, source, arg_order, requires_zero, gdim, bdim, 0)) }
     }
 }
 
