@@ -547,10 +547,9 @@ impl PointwiseIR {
                 P::WarpSumAtomicAdd(io) => {
                     cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);
                 }
-                // matrix elements are not contiguous, so are read as scalars
                 P::GatherRows { ty, p2size, .. } => {
                     let bytes_per_thread = ty.bytes() * 2usize.pow(u32::from(p2size));
-                    cost += estcost(DType::I32.bytes() + bytes_per_thread, 0);
+                    cost += estcost(DType::I32.bytes(), 0) + estcost(bytes_per_thread, p2size);
                 }
                 P::GatherRowsBwd { ty, .. } => {
                     cost += estcost(DType::I32.bytes() + ty.bytes(), 0);

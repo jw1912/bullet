@@ -12,7 +12,7 @@ use bullet_compiler::{
         DType, IRTrace, Tensor, TensorIR,
         operation::{
             BroadcastAcrossDimension, CABinary, CABinaryOp, GatherRows, GatherRowsBwd, Matmul, ReduceAcrossDimension,
-            Reduction, Select, SelectPad,
+            Reduction, Select, SelectPad, Transpose,
         },
         transform::{
             IRTransform,
@@ -30,7 +30,6 @@ pub struct MatmulToFusable;
 impl IRTransform for MatmulToFusable {
     fn apply(&self, ir: &mut TensorIR) -> Result<(), IRTrace> {
         ir.transform(RewritePass(SelectMatmulToGather))?;
-        ir.transform(RewritePass(SelectPadMatmulToWeightGrad))?;
         ir.transform(RewritePass(SelectPadMatmulToInputGrad))?;
         ir.transform(RewritePass(SelectPadReduceToGather))?;
         ir.transform(RewritePass(MatmulToBroadcastReduce))?;
@@ -76,6 +75,10 @@ rewriterule! {
 
 /// Rewrite selecting a single output of a matmul, i.e. output buckets, to instead gather
 /// the weights for that output. Looks through any biases and sums of matmuls.
+///
+/// The gradient of the weights is left as a matmul: fused into a pointwise kernel it would
+/// need an atomic add for every element of the inputs, all into the few elements of the
+/// weights, which is far slower than the matmul.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SelectMatmulToGather;
 impl RewriteRule for SelectMatmulToGather {
@@ -146,43 +149,19 @@ fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> 
 
     if let Some(&mm) = ir.parent_op::<Matmul>(node)? {
         let cols = mm.lhs.cols;
+
+        let lhs = ir.add_op([lhs], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
         let weights = ir.add_op([lhs, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
         let mul = ir.add_binary(weights, rhs, CABinary::Mul)?;
         Ok(ir.add_op([mul], ReduceAcrossDimension::new(dtype, [batch, cols], 1, Reduction::Sum))?[0])
     } else if ir.parent_op::<BroadcastAcrossDimension>(node)?.is_some() {
+        // a single column, so already row-major
         let gather = GatherRows { dtype, batch, rows, cols: 1.into() };
         Ok(ir.add_op([lhs, indices], Ok::<_, IRTrace>(gather))?[0])
     } else {
         let lhs = gather(ir, lhs, indices, select)?;
         let rhs = gather(ir, rhs, indices, select)?;
         ir.add_binary(lhs, rhs, CABinary::Add)
-    }
-}
-
-// Gradient of the weights of a matmul when a single output is selected
-rewriterule! {
-    rulename SelectPadMatmulToWeightGrad on ir
-    rewrites op (mm = [Matmul] (pad = [SelectPad] (grad) (indices)) (inputs))
-    {
-        let SelectPad { dtype, batch, inner: rows, divisor } = *pad;
-        let cols = mm.rhs.cols;
-
-        if dtype == DType::F32
-            && rows == divisor
-            && mm.batch.get() == 1
-            && mm.lhs.col_mjr
-            && !mm.rhs.col_mjr
-            && mm.lhs.rows == rows
-            && mm.lhs.cols == batch
-            && cols.is_multiple_of(CUDA_WARP_SIZE.into())
-        {
-            let (grad, indices, inputs) = (grad.id(), indices.id(), inputs.id());
-            let grad = ir.add_broadcast(grad, [batch, 1.into()], 1, cols)?;
-            let mul = ir.add_binary(grad, inputs, CABinary::Mul)?;
-            let bwd = GatherRowsBwd(GatherRows { dtype, batch, rows, cols });
-            ir.replace_operation(op.id(), [mul, indices], bwd)?;
-            return Ok(true);
-        }
     }
 }
 
@@ -204,8 +183,8 @@ rewriterule! {
             && cols.is_multiple_of(CUDA_WARP_SIZE.into())
         {
             let (weights, grad, indices) = (weights.id(), grad.id(), indices.id());
-            let gather = GatherRows { dtype, batch, rows, cols };
-            let weights = ir.add_op([weights, indices], Ok::<_, IRTrace>(gather))?[0];
+            let weights = ir.add_op([weights], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
+            let weights = ir.add_op([weights, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
             let grad = ir.add_broadcast(grad, [batch, 1.into()], 1, cols)?;
             let mul = CABinaryOp::new(ir.get_node(grad)?.ty(), CABinary::Mul);
             ir.replace_operation(op.id(), [weights, grad], mul)?;
@@ -337,8 +316,20 @@ mod tests {
         ir.operations().iter().filter(|op| op.data().downcast::<T>().is_some()).count()
     }
 
-    /// The rewrites preserve the loss and all gradients, and remove all matmuls
-    /// if the hidden layer size allows for it
+    /// Every matmul is the gradient of the weights of a layer whose outputs are selected,
+    /// which the rewrites leave alone
+    fn only_weight_grad_matmuls(ir: &TensorIR) -> Result<bool, IRTrace> {
+        for op in ir.operations() {
+            if op.data().downcast::<Matmul>().is_some() && ir.parent_op::<SelectPad>(op.inputs()[0])?.is_none() {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// The rewrites preserve the loss and all gradients, and remove all matmuls other than
+    /// the gradients of output bucket weights if the hidden layer size allows for it
     fn check_rewrites(hl: usize, buckets: usize, rewritten: bool) -> Result<(), IRTrace> {
         let (mut ir, inputs) = network(hl, buckets)?;
         let expected = ir.evaluate(inputs.clone())?.unwrap();
@@ -348,7 +339,13 @@ mod tests {
         ir.transform(MatmulToFusable)?;
         ir.check_valid()?;
 
-        assert_eq!(count::<Matmul>(&ir), if rewritten { 0 } else { matmuls });
+        if rewritten {
+            assert!(only_weight_grad_matmuls(&ir)?);
+            assert_eq!(count::<Matmul>(&ir) > 0, buckets > 1);
+        } else {
+            assert_eq!(count::<Matmul>(&ir), matmuls);
+        }
+
         assert_eq!(count::<Select>(&ir), usize::from(buckets > 1 && !rewritten));
 
         for (id, actual) in ir.evaluate(inputs)?.unwrap() {
@@ -414,7 +411,9 @@ mod tests {
     fn check_fuses(buckets: usize) -> Result<(), IRTrace> {
         let (mut ir, _) = network(128, buckets)?;
         lower(&mut ir, &cuda())?;
-        assert_eq!(count::<Matmul>(&ir), 0);
+
+        // with output buckets, the gradients of each perspective's half of the weights are left as matmuls
+        assert_eq!(count::<Matmul>(&ir), if buckets > 1 { 2 } else { 0 });
 
         let is_forward = |src: &str| src.contains("reinterpret_cast<float4*>") && src.matches("__shfl").count() == 2;
         let kernels =

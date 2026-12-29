@@ -1,10 +1,11 @@
 use crate::tensor::{DType, DValue, IRTrace, OpType, Size, TNode, TType, TValue, TensorOp, operation::CABinary};
 
-/// Given a col-major `rows x cols` matrix and a row index per batch element,
+/// Given a row-major `rows x cols` matrix and a row index per batch element,
 /// produce the `batch x cols` tensor `out[b, c] = matrix[index[b], c]`.
 ///
 /// Equivalent to `Select(broadcast(matrix))` without materialising the broadcast,
-/// other than that out of range indices give a row of zeros.
+/// other than that out of range indices give a row of zeros. A col-major matrix
+/// can be gathered from by first applying [`Transpose`](super::transpose::Transpose).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GatherRows {
     pub dtype: DType,
@@ -34,7 +35,7 @@ impl GatherRows {
                 && row < rows
             {
                 for c in 0..cols {
-                    f(rows * c + row, cols * b + c);
+                    f(cols * row + c, cols * b + c);
                 }
             }
         }
@@ -78,7 +79,7 @@ impl OpType for GatherRows {
 }
 
 /// Backwards pass of [`GatherRows`], given `batch x cols` values and a row index per
-/// batch element, sum each batch element into its row of a col-major `rows x cols` matrix.
+/// batch element, sum each batch element into its row of a row-major `rows x cols` matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GatherRowsBwd(pub GatherRows);
 
@@ -127,14 +128,14 @@ mod tests {
 
     #[test]
     fn evaluate() {
-        // [0, 2, 4]
-        // [1, 3, 5]
+        // [0, 1, 2]
+        // [3, 4, 5]
         let matrix = TValue::I32(vec![0, 1, 2, 3, 4, 5]);
         let indices = TValue::I32(vec![1, 0, 2, -1]);
         let mut output = TValue::I32(vec![7; 12]);
 
         gather().evaluate(vec![&matrix, &indices], vec![&mut output]);
-        assert_eq!(output, TValue::I32(vec![1, 3, 5, 0, 2, 4, 0, 0, 0, 0, 0, 0]));
+        assert_eq!(output, TValue::I32(vec![3, 4, 5, 0, 1, 2, 0, 0, 0, 0, 0, 0]));
     }
 
     #[test]
@@ -144,6 +145,6 @@ mod tests {
         let mut output = TValue::I32(vec![7; 6]);
 
         GatherRowsBwd(gather()).evaluate(vec![&values, &indices], vec![&mut output]);
-        assert_eq!(output, TValue::I32(vec![4, 8, 5, 10, 6, 12]));
+        assert_eq!(output, TValue::I32(vec![4, 5, 6, 8, 10, 12]));
     }
 }

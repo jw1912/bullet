@@ -430,25 +430,20 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
             let width = 2usize.checked_pow(p2size.into()).filter(|&width| width <= 4)?;
             assert!(cols.is_multiple_of(width));
 
-            let read = |i| format!("IN1[UNIQ2 + {}]", i * rows);
+            // each thread's elements are contiguous in the matrix
             let (out, value, zero) = if width == 1 {
-                (ty.to_string(), read(0), "0".to_string())
+                (ty.to_string(), "IN1[UNIQ2]".to_string(), "0".to_string())
             } else {
-                let values = (0..width).map(read).collect::<Vec<_>>().join(", ");
-                let zeros = vec!["0"; width].join(", ");
-                (
-                    format!("{ty}{width}"),
-                    dialect.make_vec(ty, width as u32, &values),
-                    dialect.make_vec(ty, width as u32, &zeros),
-                )
+                let out = format!("{ty}{width}");
+                let value = format!("{}(IN1)[UNIQ2 / {width}]", dialect.reinterpret_cast(&out));
+                (out, value, dialect.make_vec(ty, width as u32, &vec!["0"; width].join(", ")))
             };
 
             Some(format!(
                 "\
                 const int UNIQ1 = IN2[IN3 / {threads}];
-                const int UNIQ2 = (IN3 % {threads}) * {} + UNIQ1;
+                const int UNIQ2 = UNIQ1 * {cols} + (IN3 % {threads}) * {width};
                 const {out} OUT1 = UNIQ1 >= 0 && UNIQ1 < {rows} ? {value} : {zero};",
-                width * rows,
                 threads = cols / width,
             ))
         }
@@ -456,7 +451,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
             "\
             const int UNIQ1 = IN2[IN3 / {cols}];
             if (UNIQ1 >= 0 && UNIQ1 < {rows}) {}",
-            dialect.atomic_add(&format!("IN1 + (IN3 % {cols}) * {rows} + UNIQ1"), "IN4")
+            dialect.atomic_add(&format!("IN1 + UNIQ1 * {cols} + IN3 % {cols}"), "IN4")
         )),
     }
 }
