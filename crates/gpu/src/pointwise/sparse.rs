@@ -9,7 +9,7 @@
 //!
 //! Sorted backwards laid out the same can share a kernel, staging their gradients only once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bullet_compiler::tensor::{
     DType, IRTrace, OpType, Size, TType, TValue, TensorIR, TensorOp,
@@ -30,9 +30,10 @@ const ROWS: usize = 32;
 const THREADS: usize = 512;
 /// Counters used to sort, features with the same low bits share one
 const BINS: usize = 8192;
-/// Staged gradients take 8KB of shared memory each, and sums over rows 2KB each, of the 48KB allowed
+/// Each cell of staged gradients takes 8KB of shared memory, and sums over rows and the pairs
+/// buffer 2KB each, of the 48KB allowed
 pub const MAX_STAGED: usize = 5;
-pub const MAX_ROW_SUMS: usize = 4;
+pub const MAX_ROW_SUMS: usize = 3;
 
 /// Takes `lists` lists of sparse indices, and for each chunk returns
 /// - pairs of `(feature << pair_bits) | (position in chunk * lists + list)`, such that
@@ -206,22 +207,36 @@ impl SparseMatmulBwdSorted {
         self.sort.batch == other.sort.batch && self.rows == other.rows
     }
 
-    /// Sum the staged gradients of each term into the weights, where `slots` is where each term is staged
-    fn accumulate(&self, [weights, pairs, counts]: [String; 3], slots: &[usize]) -> String {
+    fn offsets(&self) -> Vec<usize> {
+        self.terms.iter().map(|term| term.1).collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
+    /// Gradients summed into each cell of the area this stages into, see [`StageLayout`]
+    fn area<G: Copy + Ord>(&self, gradients: &[G]) -> Vec<Vec<G>> {
+        let lists = self.sort.lists;
+        let offsets = self.offsets();
+        let mut cells = vec![Vec::new(); offsets.len() * lists];
+
+        for (&(list, offset), &gradient) in self.terms.iter().zip(gradients) {
+            cells[offsets.binary_search(&offset).unwrap() * lists + list].push(gradient);
+        }
+
+        // so that areas staging the same gradients are equal
+        cells.iter_mut().for_each(|cell| cell.sort());
+        cells
+    }
+
+    /// Sum the staged gradients into the weights, from the area starting at cell `base`
+    fn accumulate(&self, [weights, pairs, counts]: [String; 3], base: usize) -> String {
         let lists = self.sort.lists;
         let pair_bits = self.sort.pair_bits();
-        let offsets = self.terms.iter().map(|term| term.1).collect::<BTreeSet<_>>();
+        let offsets = self.offsets();
 
         let init = offsets.iter().map(|x| format!("    float acc{x} = 0.0f;\n")).collect::<String>();
-        let accumulate = self
-            .terms
+        let accumulate = offsets
             .iter()
-            .zip(slots)
-            .map(|((list, offset), slot)| {
-                format!(
-                    "            if (slot % {lists} == {list}) acc{offset} += stage[{slot}][slot / {lists}][lane];\n"
-                )
-            })
+            .enumerate()
+            .map(|(k, offset)| format!("acc{offset} += staged[{}]; ", (base + k * lists) * POSITIONS * ROWS))
             .collect::<String>();
         let flush = offsets
             .iter()
@@ -234,6 +249,18 @@ impl SparseMatmulBwdSorted {
             .collect::<Vec<_>>()
             .join(" ");
 
+        // the pair is the same across the warp
+        let step = format!(
+            "\
+            if (pair >> {pair_bits} != feature) {{
+                {flush}
+                feature = pair >> {pair_bits};
+            }}
+            const float* staged = lane_stage + (pair & {mask}) * {ROWS};
+            {accumulate}",
+            mask = (1 << pair_bits) - 1,
+        );
+
         format!(
             "\
 // each warp sums a slice of the sorted pairs, with each lane handling a row
@@ -241,44 +268,126 @@ impl SparseMatmulBwdSorted {
     const int* chunk = {pairs} + blockIdx.x * {chunk_pairs};
     const int count = {counts}[blockIdx.x];
     const int end = count * (warp + 1) / {warps};
+    const float* lane_stage = stage + lane;
     int feature = -1;
 {init}\
-    for (int start = count * warp / {warps}; start < end; start += 32) {{
-        const int loaded = start + lane < end ? chunk[start + lane] : 0;
-        for (int i = 0; i < 32 && start + i < end; i++) {{
-            const int pair = __shfl_sync(0xffffffff, loaded, i);
-            if (pair >> {pair_bits} != feature) {{
-                {flush}
-                feature = pair >> {pair_bits};
-            }}
-            const int slot = pair & {mask};
-{accumulate}\
+    int start = count * warp / {warps};
+    // whole groups of 32 pairs, which need no bounds checks
+    for (; start + 32 <= end; start += 32) {{
+        __syncwarp();
+        warp_pairs[lane] = chunk[start + lane];
+        __syncwarp();
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {{
+            const int pair = warp_pairs[i];
+{step}
         }}
+    }}
+    // then the rest
+    __syncwarp();
+    if (start + lane < end) warp_pairs[lane] = chunk[start + lane];
+    __syncwarp();
+    for (int i = 0; i < end - start; i++) {{
+        const int pair = warp_pairs[i];
+{step}
     }}
     {flush}
 }}
 ",
             warps = THREADS / 32,
             chunk_pairs = self.sort.chunk_pairs(),
-            mask = (1 << pair_bits) - 1,
         )
     }
 }
 
+/// Where gradients are staged in shared memory for sorted backwards.
+///
+/// Each backward accumulates from an area of `[offset][position * lists + list][row]`, so for any
+/// pair the gradient of each offset is a constant distance from `slot * ROWS`. An area is made of
+/// `offsets * lists` cells of `POSITIONS * ROWS` gradients, and backwards that would stage the
+/// same gradients share one.
+pub struct StageLayout<G> {
+    /// Each area, by what it stages and the number of lists of its backwards, alongside its first cell
+    areas: Vec<(usize, Vec<Vec<G>>, usize)>,
+    /// Area of each backward
+    bwds: Vec<usize>,
+}
+
+impl<G: Copy + Ord> StageLayout<G> {
+    /// `bwds` are all laid out the same, along with the gradient of each of their terms
+    pub fn new(bwds: &[(&SparseMatmulBwdSorted, &[G])]) -> Self {
+        let mut areas = Vec::new();
+        let mut cells = 0;
+        let mut seen = BTreeMap::new();
+
+        let bwds = bwds
+            .iter()
+            .map(|(bwd, gradients)| {
+                let key = (bwd.sort.lists, bwd.area(gradients));
+                *seen.entry(key.clone()).or_insert_with(|| {
+                    let base = cells;
+                    cells += key.1.len();
+                    areas.push((key.0, key.1, base));
+                    areas.len() - 1
+                })
+            })
+            .collect();
+
+        Self { areas, bwds }
+    }
+
+    /// Number of cells of shared memory needed
+    pub fn cells(&self) -> usize {
+        self.areas.iter().map(|(_, cells, _)| cells.len()).sum()
+    }
+
+    /// First cell of the area of the `i`th backward
+    fn base(&self, i: usize) -> usize {
+        self.areas[self.bwds[i]].2
+    }
+
+    /// Write the gradients of each cell, given the name of each gradient, for the position `pos`
+    fn write(&self, name: impl Fn(G) -> String) -> String {
+        let mut code = String::new();
+
+        for (lists, cells, base) in &self.areas {
+            for (i, cell) in cells.iter().enumerate() {
+                let value = if cell.is_empty() {
+                    "0.0f".to_string()
+                } else {
+                    cell.iter().map(|&g| name(g)).collect::<Vec<_>>().join(" + ")
+                };
+
+                let (block, list) = (base + i / lists * lists, i % lists);
+                code += &format!(
+                    "stage[{} + (pos * {lists} + {list}) * {ROWS} + lane] = {value};\n",
+                    block * POSITIONS * ROWS
+                );
+            }
+        }
+
+        code
+    }
+}
+
 /// A [`SparseMatmulBwdSorted`] in a kernel, with the names of its `[weights, pairs, counts]`
-/// buffers and the slot each of its terms is staged in
+/// buffers and which staged gradient each of its terms uses
 pub struct StagedBwd<'a> {
     pub bwd: &'a SparseMatmulBwdSorted,
     pub bufs: [String; 3],
     pub slots: &'a [usize],
 }
 
-/// Given code that stages `staged` gradients for a single (position, row), generate the body of the
-/// whole kernel, which runs each of `bwds` (all laid out the same) on them in turn. `sums` are the
-/// names of the buffers that each `SumRows` accumulates into.
-pub fn wrap_body(bwds: Vec<StagedBwd>, staged: usize, body: &str, sums: &[String]) -> String {
+/// Given code that computes the gradients for a single (position, row), naming the `i`th staged
+/// gradient `staged{i}`, generate the body of the whole kernel, which runs each of `bwds` (all laid
+/// out the same) on them in turn. `sums` are the names of the buffers that each `SumRows`
+/// accumulates into.
+pub fn wrap_body(bwds: Vec<StagedBwd>, body: &str, sums: &[String]) -> String {
     let rows = bwds[0].bwd.rows.get();
     assert!(bwds.iter().all(|x| x.bwd.same_layout(bwds[0].bwd)), "Sparse backwards are not laid out the same!");
+
+    let layout = StageLayout::new(&bwds.iter().map(|x| (x.bwd, x.slots)).collect::<Vec<_>>());
+    let write_stage = layout.write(|i| format!("staged{i}"));
 
     let init_sums = (0..sums.len()).map(|i| format!("float sum{i} = 0.0f;\n")).collect::<String>();
     let share_sums = (0..sums.len())
@@ -299,23 +408,28 @@ if (warp == 0) {{
         })
         .collect::<String>();
 
-    let accumulate = bwds.into_iter().map(|x| x.bwd.accumulate(x.bufs, x.slots)).collect::<String>();
+    let accumulate =
+        bwds.into_iter().enumerate().map(|(i, x)| x.bwd.accumulate(x.bufs, layout.base(i))).collect::<String>();
 
     format!(
         "\
-__shared__ float stage[{staged}][{POSITIONS}][{ROWS}];
+__shared__ float stage[{size}];
+__shared__ int pairs_buf[{THREADS}];
 const int lane = threadIdx.x % 32;
 const int warp = threadIdx.x / 32;
+int* warp_pairs = pairs_buf + warp * 32;
 const int row = blockIdx.y * {ROWS} + lane;
 {init_sums}\
 for (int pos = warp; pos < {POSITIONS}; pos += {warps}) {{
 const int tid = (blockIdx.x * {POSITIONS} + pos) * {rows} + row;
 {body}\
+{write_stage}\
 }}
 {share_sums}\
 __syncthreads();
 {write_sums}\
 {accumulate}",
+        size = layout.cells() * POSITIONS * ROWS,
         warps = THREADS / 32,
     )
 }
@@ -395,15 +509,18 @@ impl IRTransform for SplitSparseMatmulBwd {
                 SortSparseIndices { batch: first.batch(), cols: first.cols(), nnz: first.nnz(), lists: lists.len() };
             let sorted = SparseMatmulBwdSorted { sort, rows: first.rows(), stride: first.stride(), terms };
 
+            let gradients = gradients.collect::<Vec<_>>();
+            let cells = StageLayout::new(&[(&sorted, &gradients[..])]).cells();
+
             if first.dtype() == DType::F32
-                && bwds.len() <= MAX_STAGED
+                && cells <= MAX_STAGED
                 && bwds.iter().all(|bwd| bwd.0.nnz() == first.nnz())
                 && first.batch().get().is_multiple_of(POSITIONS)
                 && first.rows().get().is_multiple_of(ROWS)
                 && first.cols().get() <= 1 << (31 - sort.pair_bits())
             {
                 let pairs = ir.add_op(lists, Ok::<_, IRTrace>(sort))?;
-                let inputs = gradients.chain(pairs).collect::<Vec<_>>();
+                let inputs = gradients.into_iter().chain(pairs).collect::<Vec<_>>();
                 ir.replace_op(op.id(), AddOperation::new(inputs, Ok(TensorOp::new(sorted))))?;
             }
         }
@@ -519,6 +636,36 @@ mod tests {
             inputs.insert(list.node(), rng.indices(batch, nnz, cols));
         }
 
+        (ir, inputs)
+    }
+
+    /// Uses as much shared memory as the backward is allowed
+    fn largest(rows: usize, cols: usize) -> (TensorIR, BTreeMap<NodeId, TValue>) {
+        let (batch, nnz) = (192, 6);
+        let bwd = SparseMatmul::new(DType::F32, batch, rows, cols, rows, 0, nnz).unwrap().invert();
+
+        let b = IRBuilder::default();
+        let x = b.add_input(batch * rows, DType::F32);
+        let outer = (0..MAX_STAGED).map(|_| b.add_input(batch * rows, DType::F32)).collect::<Vec<_>>();
+        let lists = (0..MAX_STAGED).map(|_| b.add_input(batch * nnz, DType::I32)).collect::<Vec<_>>();
+
+        let gradients = outer.iter().map(|&g| (g * x).unwrap()).collect::<Vec<_>>();
+        let mut terms = gradients.iter().zip(&lists).map(|(&g, &i)| b.add_op([g, i], bwd).unwrap()[0]);
+        let first = terms.next().unwrap();
+        let w = terms.fold(first, |acc, x| (acc + x).unwrap());
+        let sums = gradients[..MAX_ROW_SUMS].iter().map(|g| g.reduce_sum([batch, rows], 0).unwrap());
+
+        let mut ir = b.build([w].into_iter().chain(sums).collect::<Vec<_>>());
+        ir.optimise().unwrap();
+
+        let mut rng = Rng::default();
+        let mut inputs = BTreeMap::new();
+        for g in [x].into_iter().chain(outer) {
+            inputs.insert(g.node(), rng.floats(batch * rows));
+        }
+        for i in lists {
+            inputs.insert(i.node(), rng.indices(batch, nnz, cols));
+        }
         (ir, inputs)
     }
 
@@ -639,7 +786,7 @@ mod tests {
         }
     }
 
-    /// Backwards of different weights share a kernel, which stages their shared gradients once
+    /// Backwards of different weights share a kernel, and stage the same gradients once
     #[test]
     fn fuses_different_weights() {
         let (mut ir, _) = two_weights(64, [40, 100]);
@@ -651,16 +798,18 @@ mod tests {
         ir.transform(CodegenPointwise(cuda())).unwrap();
         let ops = ir.operations();
         let main = ops.iter().find_map(|op| op.data().downcast::<KernelSrc>()).unwrap();
-        assert!(main.source.contains("__shared__ float stage[2][64][32];"), "gradients staged more than once");
+        // one cell for each (offset, list), of 64 positions by 32 rows
+        assert!(main.source.contains("__shared__ float stage[8192];"), "gradients staged more than once");
         assert!(main.source.contains("sum0 += n"), "bias not summed before the atomic");
     }
 
     /// Only backwards laid out the same, whose gradients fit in shared memory together, share a kernel
     #[test]
     fn fuses_only_with_same_layout() {
+        // each term has its own list, so stages into a cell of its own
         let kernels = |rows: [usize; 2], gradients: [usize; 2], shared: bool| {
             let b = IRBuilder::default();
-            let i = b.add_input(128 * 6, DType::I32);
+            let lists = (0..3).map(|_| b.add_input(128 * 6, DType::I32)).collect::<Vec<_>>();
             let common = (0..gradients[0]).map(|_| b.add_input(128 * rows[0], DType::F32)).collect::<Vec<_>>();
 
             let outs = [0, 1].map(|w| {
@@ -670,7 +819,7 @@ mod tests {
 
                 let inputs = (0..gradients[w]).flat_map(|j| {
                     let g = if shared { common[j] } else { b.add_input(128 * rows[w], DType::F32) };
-                    [g, i]
+                    [g, lists[j]]
                 });
                 b.add_op(inputs.collect::<Vec<_>>(), multi).unwrap()[0]
             });
@@ -687,28 +836,47 @@ mod tests {
         assert_eq!(kernels([64, 64], [3, 3], true), 1, "shared gradients only staged once");
     }
 
+    /// Staging as many gradients and summing as many rows as are allowed still fuses
+    #[test]
+    fn fuses_largest() {
+        let (mut ir, _) = largest(64, 40);
+        fuse(&mut ir);
+        assert_eq!(count::<SparseMatmulBwdSorted>(&ir), 0);
+        assert_eq!(count::<FusedPointwise>(&ir), 1);
+
+        ir.transform(CodegenPointwise(cuda())).unwrap();
+        let ops = ir.operations();
+        let main = ops.iter().find_map(|op| op.data().downcast::<KernelSrc>()).unwrap();
+        assert!(main.source.contains(&format!("__shared__ float stage[{}];", MAX_STAGED * 64 * 32)));
+        assert!(main.source.contains(&format!("__shared__ float sums{}", MAX_ROW_SUMS - 1)));
+    }
+
     #[test]
     fn applies_only_to_supported_shapes_and_devices() {
-        let splits = |batch, rows, cols, terms, props| {
+        // with `cells` lists, each of `terms / cells` terms
+        let splits_into = |batch, rows, cols, terms: usize, cells: usize, props| {
             let bwd = SparseMatmul::new(DType::F32, batch, rows, cols, rows, 0, 6).unwrap().invert();
             let mut multi = SparseMatmulBwdMulti::new(bwd);
             (1..terms).for_each(|_| multi.push(bwd).unwrap());
 
             let b = IRBuilder::default();
-            let i = b.add_input(batch * 6, DType::I32);
-            let inputs = (0..terms).flat_map(|_| [b.add_input(batch * rows, DType::F32), i]).collect::<Vec<_>>();
+            let lists = (0..cells).map(|_| b.add_input(batch * 6, DType::I32)).collect::<Vec<_>>();
+            let inputs =
+                (0..terms).flat_map(|j| [b.add_input(batch * rows, DType::F32), lists[j % cells]]).collect::<Vec<_>>();
             let out = b.add_op(inputs, multi).unwrap()[0];
             let mut ir = b.build([out]);
 
             ir.transform(SplitSparseMatmulBwd(props)).unwrap();
             count::<SparseMatmulBwdSorted>(&ir) == 1
         };
+        let splits = |batch, rows, cols, cells, props| splits_into(batch, rows, cols, cells, cells, props);
 
         assert!(splits(128, 64, 40, 1, cuda()));
         assert!(splits(128, 64, 100_000, 1, cuda()));
         assert!(splits(128, 64, 1 << 24, 1, cuda()));
         assert!(splits(128, 64, 40, 5, cuda()));
         assert!(!splits(128, 64, 40, 6, cuda()), "gradients do not fit in shared memory");
+        assert!(splits_into(128, 64, 40, 12, 2, cuda()), "terms of the same list summed into a cell");
         assert!(!splits(128, 48, 40, 1, cuda()), "rows not a multiple of 32");
         assert!(!splits(96, 64, 40, 1, cuda()), "batch not a multiple of 64");
         assert!(!splits(128, 64, (1 << 25) + 1, 1, cuda()), "feature does not fit in a sorted pair");
@@ -727,8 +895,10 @@ mod tests {
         };
 
         // respectively: small, more rows than fit in a single block, more features than the sort has
-        // counters with weights larger than the L2 of most GPUs, and backwards of two weights in one kernel
-        let examples = [example(64, 40), example(512, 40), example(64, 100_000), two_weights(64, [40, 20_000])];
+        // counters with weights larger than the L2 of most GPUs, backwards of two weights in one kernel,
+        // and all the shared memory allowed
+        let examples =
+            [example(64, 40), example(512, 40), example(64, 100_000), two_weights(64, [40, 20_000]), largest(64, 40)];
 
         for (ir, inputs) in examples {
             let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();

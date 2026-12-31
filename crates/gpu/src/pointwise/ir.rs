@@ -40,7 +40,7 @@ pub struct PointwiseIR {
     /// The kernel is laid out around these if present (which are all laid out the same),
     /// alongside their `[weights, pairs, counts]` and the slot each of their terms is staged in
     sorted_bwds: Vec<(SparseMatmulBwdSorted, [NodeId; 3], Vec<usize>)>,
-    /// Number of gradients staged for `sorted_bwds`
+    /// Number of gradients staged for `sorted_bwds`, see `sparse::StageLayout`
     staged: usize,
     /// Destinations of each `SumRows`
     row_sums: Vec<NodeId>,
@@ -486,7 +486,7 @@ impl PointwiseIR {
         if !self.sorted_bwds.is_empty() {
             let sums = self.row_sums.iter().map(|&buf| name(buf)).collect::<Vec<_>>();
             let bwds = self.sorted_bwds.iter().map(|(bwd, bufs, slots)| StagedBwd { bwd, bufs: bufs.map(name), slots });
-            code = sparse::wrap_body(bwds.collect(), self.staged, &code, &sums);
+            code = sparse::wrap_body(bwds.collect(), &code, &sums);
         }
 
         let mut src = String::new();

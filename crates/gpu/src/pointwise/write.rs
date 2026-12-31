@@ -109,7 +109,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
 
     match op {
         PointwiseOp::Buffer { .. } => None,
-        PointwiseOp::Stage(i) => Some(format!("stage[{i}][pos][lane] = IN1;")),
+        PointwiseOp::Stage(i) => Some(format!("const float staged{i} = IN1;")),
         PointwiseOp::SumRows(i) => Some(format!("sum{i} += IN1;")),
         PointwiseOp::Div => Some("const int OUT1 = IN1 / IN2;".into()),
         PointwiseOp::Rem => Some("const int OUT1 = IN1 % IN2;".into()),

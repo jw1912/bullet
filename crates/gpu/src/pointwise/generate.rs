@@ -13,7 +13,7 @@ use crate::runtime::{CUDA_WARP_SIZE, DeviceProps};
 
 use super::{
     PointwiseBuf, PointwiseBuilder, PointwiseIR,
-    sparse::{MAX_ROW_SUMS, MAX_STAGED, SparseMatmulBwdSorted},
+    sparse::{MAX_ROW_SUMS, MAX_STAGED, SparseMatmulBwdSorted, StageLayout},
 };
 
 /// Whether a reduction can be done by summing over each warp, and accumulating the
@@ -33,7 +33,7 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
     let mut p2size = 2;
     // the first sorted sparse backward, which any others must be laid out the same as
     let mut sorted_bwd: Option<&SparseMatmulBwdSorted> = None;
-    let mut staged = BTreeSet::new();
+    let mut sorted_bwds = Vec::new();
 
     let ops = ir.ordered_operations()?;
     for op in &ops {
@@ -95,9 +95,8 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
                 return Ok(None);
             }
 
-            // gradients shared between them are only staged once
-            staged.extend(gradients.iter().copied());
-            if staged.len() > MAX_STAGED {
+            sorted_bwds.push((bwd, gradients));
+            if StageLayout::new(&sorted_bwds).cells() > MAX_STAGED {
                 return Ok(None);
             }
 
