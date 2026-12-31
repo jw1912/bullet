@@ -21,6 +21,15 @@ use crate::{
     runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect, Dim3},
 };
 
+/// Threads of kernels with sparse matmuls are laid out by slices of this many rows, so that
+/// the threads in flight all read the same slice of the weights, and the rows of features
+/// shared between nearby positions are reused from L1.
+///
+/// Even when vectorised a slice is whole warps, so each warp still handles consecutive
+/// elements (as warp sums need).
+const SPMM_SLICE_ROWS: usize = 128;
+const _: () = assert!(SPMM_SLICE_ROWS / 4 >= CUDA_WARP_SIZE);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Pointwise;
 impl TypeSystem for Pointwise {
@@ -456,9 +465,33 @@ impl PointwiseIR {
         Ok(())
     }
 
+    /// If threads are laid out by slices of rows (see [`SPMM_SLICE_ROWS`]), the number of threads
+    /// for each position, and in each slice of a position
+    fn spmm_slices(&self, props: &DeviceProps) -> Option<(usize, usize)> {
+        // sorted backwards have their own layout, and ROCm loads indices once for each wave,
+        // assuming it handles a single position
+        if !self.sorted_bwds.is_empty() || props.dialect() != Dialect::CudaHip || props.is_rocm() {
+            return None;
+        }
+
+        let mut slices = None;
+        for op in self.ir.operations() {
+            if let PointwiseOp::SpMM { rows, p2size, .. } = *op.data() {
+                let these = (rows >> p2size, SPMM_SLICE_ROWS >> p2size);
+                if !rows.is_multiple_of(SPMM_SLICE_ROWS) || slices.is_some_and(|x| x != these) {
+                    return None;
+                }
+                slices = Some(these);
+            }
+        }
+
+        slices.filter(|&(rows, slice)| rows > slice && self.size.get().is_multiple_of(rows))
+    }
+
     pub fn source_code(&self, kernel_name: &str, props: &DeviceProps) -> Result<String, fmt::Error> {
         let name = |id: NodeId| format!("n{}", id.inner());
         let mut code = String::new();
+        let slices = self.spmm_slices(props);
 
         for op_id in self.ir.topo_order_ops().unwrap() {
             let op = self.ir.op(op_id).unwrap();
@@ -466,6 +499,19 @@ impl PointwiseIR {
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
                 let mut src = match op.data() {
                     PointwiseOp::ThreadId if !self.sorted_bwds.is_empty() => "const int OUT1 = tid;".to_string(),
+                    PointwiseOp::ThreadId if slices.is_some() => {
+                        let (rows, slice) = slices.unwrap();
+                        let size = self.size.get();
+                        let per_slice = size / rows * slice;
+                        format!(
+                            "\
+const int idx_in_grid = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
+const int UNIQ1 = idx_in_grid * blockDim.x + threadIdx.x;
+if (UNIQ1 >= {size}) return;
+// laid out by slices of rows, which are each handled for every position in turn
+const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * {slice} + UNIQ1 % {slice};"
+                        )
+                    }
                     &data => code_str(data, self.size, props).unwrap(),
                 };
 
