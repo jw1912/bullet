@@ -399,15 +399,16 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let (b, i) = builder.tid().div_rem(k);
             let first = narrow.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
 
-            for n in 0..outputs {
+            let vals = (0..outputs).map(|n| {
                 let idx = match first {
                     Some(first) => (first + n) * k + i,
                     None => i + n * k,
                 };
 
-                let w = weights.read(idx, p2size);
-                dest.warp_sum_atomic_add(b * outputs + n, w * x);
-            }
+                weights.read(idx, p2size) * x
+            });
+
+            dest.warp_sums_atomic_add(b * outputs, &vals.collect::<Vec<_>>());
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
