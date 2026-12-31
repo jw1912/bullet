@@ -53,6 +53,8 @@ pub struct PointwiseIR {
     staged: usize,
     /// Destinations of each `SumRows`
     row_sums: Vec<NodeId>,
+    /// The order to handle batch elements in, alongside the number of threads for each
+    order: Option<(NodeId, usize)>,
 }
 
 impl PointwiseIR {
@@ -74,6 +76,7 @@ impl PointwiseIR {
             sorted_bwds: Vec::new(),
             staged: 0,
             row_sums: Vec::new(),
+            order: None,
         })
     }
 
@@ -413,6 +416,25 @@ impl PointwiseIR {
         Ok(())
     }
 
+    /// Handle batch elements, each of `per_element` threads, in the order given by `buf`, a permutation of
+    /// the batch - only a hint, as this doesn't change the result. With more than one order, the first is used.
+    pub fn order_by(&mut self, buf: NodeId, per_element: usize) -> Result<(), IRError> {
+        let PType::Pointer(DType::I32) = self.ir.node(buf)?.ty() else {
+            return Err("Order must be a buffer of integers!".into());
+        };
+
+        if !self.size.get().is_multiple_of(per_element) || !per_element.is_multiple_of(CUDA_WARP_SIZE) {
+            return Err("Batch elements must each be whole warps!".into());
+        }
+
+        if self.order.is_none() {
+            self.read_from.insert(buf);
+            self.order = Some((buf, per_element));
+        }
+
+        Ok(())
+    }
+
     /// Accumulate `value` into `buf[row]`, only in kernels with a `SparseMatmulBwdSorted`
     pub fn sum_rows(&mut self, buf: NodeId, value: NodeId) -> Result<(), IRError> {
         self.ir.add_op([value], PointwiseOp::SumRows(self.row_sums.len()))?;
@@ -520,6 +542,9 @@ impl PointwiseIR {
         let name = |id: NodeId| format!("n{}", id.inner());
         let mut code = String::new();
         let slices = self.spmm_slices(props);
+        // sorted backwards have their own layout
+        let cuda = props.dialect() == Dialect::CudaHip && !props.is_rocm();
+        let order = self.order.filter(|_| self.sorted_bwds.is_empty() && cuda);
 
         for op_id in self.ir.topo_order_ops().unwrap() {
             let op = self.ir.op(op_id).unwrap();
@@ -527,18 +552,41 @@ impl PointwiseIR {
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
                 let mut src = match op.data() {
                     PointwiseOp::ThreadId if !self.sorted_bwds.is_empty() => "const int OUT1 = tid;".to_string(),
-                    PointwiseOp::ThreadId if slices.is_some() => {
-                        let (rows, slice) = slices.unwrap();
+                    PointwiseOp::ThreadId if slices.is_some() || order.is_some() => {
                         let size = self.size.get();
-                        let per_slice = size / rows * slice;
-                        format!(
+                        let mut src = format!(
                             "\
 const int idx_in_grid = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
 const int UNIQ1 = idx_in_grid * blockDim.x + threadIdx.x;
 if (UNIQ1 >= {size}) return;
+"
+                        );
+
+                        let laid_out = if let Some((rows, slice)) = slices {
+                            let per_slice = size / rows * slice;
+                            src += &format!(
+                                "\
 // laid out by slices of rows, which are each handled for every position in turn
-const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * {slice} + UNIQ1 % {slice};"
-                        )
+const int UNIQ2 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * {slice} + UNIQ1 % {slice};
+"
+                            );
+                            "UNIQ2"
+                        } else {
+                            "UNIQ1"
+                        };
+
+                        if let Some((buf, per)) = order {
+                            let buf = name(buf);
+                            src += &format!(
+                                "\
+// with batch elements in the given order
+const int OUT1 = {buf}[{laid_out} / {per}] * {per} + {laid_out} % {per};"
+                            );
+                        } else {
+                            src += &format!("const int OUT1 = {laid_out};");
+                        }
+
+                        src
                     }
                     &data => code_str(data, self.size, props).unwrap(),
                 };

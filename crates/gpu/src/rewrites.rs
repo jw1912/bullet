@@ -22,7 +22,10 @@ use bullet_compiler::{
     },
 };
 
-use crate::runtime::CUDA_WARP_SIZE;
+use crate::{
+    pointwise::order::{BucketOrder, MAX_ORDERED_BUCKETS},
+    runtime::CUDA_WARP_SIZE,
+};
 
 /// Apply all rewrites in this module
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +44,11 @@ impl IRTransform for MatmulToFusable {
 /// Most outputs for each batch element of a [`NarrowMatmul`], each of which is a sum over warps
 pub const MAX_NARROW_OUTPUTS: usize = 32;
 
+/// Batch elements of a bucketed [`NarrowMatmul`] are only computed in the order of their buckets if the
+/// weights of all buckets take more than this, as otherwise they stay in L1 anyway, and the order just
+/// scatters the reads and writes of each batch element
+pub const MIN_ORDERED_WEIGHT_BYTES: usize = 64 * 1024;
+
 /// A few outputs for each batch element, each the dot product of a row of the (row-major)
 /// weights with that batch element's inputs, i.e. `out[b][n] = sum_i weights[r + n][i] * x[b][i]`.
 /// With buckets the third input is the bucket of each batch element and `r = outputs * bucket`,
@@ -54,19 +62,25 @@ pub struct NarrowMatmul {
     pub k: Size,
     pub outputs: usize,
     pub buckets: Option<usize>,
+    /// Whether the last input is the [`BucketOrder`] of the buckets, the order in which to
+    /// compute the batch elements so that the weights of few buckets are needed at once.
+    /// It doesn't change the result.
+    pub ordered: bool,
 }
 
 impl OpType for NarrowMatmul {
     fn opname(&self) -> String {
-        let Self { batch, k, outputs, buckets } = *self;
+        let Self { batch, k, outputs, buckets, ordered } = *self;
         let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
-        format!("matmul.narrow<{batch:?}, {k:?} -> {outputs}{buckets}>")
+        let ordered = if ordered { ", ordered" } else { "" };
+        format!("matmul.narrow<{batch:?}, {k:?} -> {outputs}{buckets}{ordered}>")
     }
 
     fn inputs(&self) -> Vec<TType> {
         let rows = self.outputs * self.buckets.unwrap_or(1);
         let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * self.k, DType::F32)];
         inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
+        inputs.extend(self.ordered.then(|| TType::new(self.batch, DType::I32)));
         inputs
     }
 
@@ -116,7 +130,7 @@ rewriterule! {
         {
             let (lhs, rhs) = (lhs.id(), rhs.id());
             let transpose = Transpose { dtype: mm.dtype, rows, cols: k };
-            let narrow = NarrowMatmul { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None };
+            let narrow = NarrowMatmul { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None, ordered: false };
             let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
             ir.replace_operation(op.id(), [weights, rhs], narrow)?;
             return Ok(true);
@@ -181,7 +195,15 @@ impl RewriteRule for SelectMatmulToGather {
             return Ok(false);
         }
 
-        let gathered = gather(ir, values, indices, &select)?;
+        // the order of the buckets, for any `NarrowMatmul`s to use (removed if unused)
+        let (batch, buckets) = (select.batch, select.divisor.get());
+        let order = if buckets <= MAX_ORDERED_BUCKETS {
+            Some(ir.add_op([indices], Ok::<_, IRTrace>(BucketOrder { batch, buckets }))?[0])
+        } else {
+            None
+        };
+
+        let gathered = gather(ir, values, indices, order, &select)?;
         ir.swap_outputs(gathered, op.outputs()[0])?;
         ir.remove_op(op.id())?;
         Ok(true)
@@ -227,7 +249,13 @@ fn gather_kind(ir: &TensorIR, node: NodeId, select: &Select) -> Result<Option<Ga
 }
 
 /// Construct `select(node, indices)` for a `node` accepted by [`gather_kind`]
-fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> Result<NodeId, IRTrace> {
+fn gather(
+    ir: &mut TensorIR,
+    node: NodeId,
+    indices: NodeId,
+    order: Option<NodeId>,
+    select: &Select,
+) -> Result<NodeId, IRTrace> {
     let Select { dtype, batch, inner: rows, divisor: buckets } = *select;
     let outputs = rows / buckets;
     let [lhs, rhs] = {
@@ -245,16 +273,19 @@ fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> 
             let mul = ir.add_binary(weights, rhs, CABinary::Mul)?;
             Ok(ir.add_op([mul], ReduceAcrossDimension::new(dtype, [batch, cols], 1, Reduction::Sum))?[0])
         } else {
-            let narrow = NarrowMatmul { batch, k: cols, outputs: outputs.get(), buckets: Some(buckets.get()) };
-            Ok(ir.add_op([lhs, rhs, indices], Ok::<_, IRTrace>(narrow))?[0])
+            let order = order.filter(|_| rows.get() * cols.get() * dtype.bytes() > MIN_ORDERED_WEIGHT_BYTES);
+            let buckets = Some(buckets.get());
+            let narrow = NarrowMatmul { batch, k: cols, outputs: outputs.get(), buckets, ordered: order.is_some() };
+            let inputs = [lhs, rhs, indices].into_iter().chain(order).collect::<Vec<_>>();
+            Ok(ir.add_op(inputs, Ok::<_, IRTrace>(narrow))?[0])
         }
     } else if ir.parent_op::<BroadcastAcrossDimension>(node)?.is_some() {
         // a single column, so already row-major
         let gather = GatherRows { dtype, batch, rows: buckets, cols: outputs };
         Ok(ir.add_op([lhs, indices], Ok::<_, IRTrace>(gather))?[0])
     } else {
-        let lhs = gather(ir, lhs, indices, select)?;
-        let rhs = gather(ir, rhs, indices, select)?;
+        let lhs = gather(ir, lhs, indices, order, select)?;
+        let rhs = gather(ir, rhs, indices, order, select)?;
         ir.add_binary(lhs, rhs, CABinary::Add)
     }
 }
@@ -587,6 +618,26 @@ mod tests {
         Ok(())
     }
 
+    /// With output buckets whose weights don't fit in L1 together, the forward kernel computes batch
+    /// elements in the order of their buckets, from a single `BucketOrder` for both perspectives
+    #[test]
+    fn large_bucketed_weights_are_ordered() -> Result<(), IRTrace> {
+        // the weights of all buckets take 64KB and 128KB respectively
+        for (hl, ordered) in [(128, false), (256, true)] {
+            let (mut ir, _) = network(hl, 16, 8)?;
+            lower(&mut ir, &cuda())?;
+
+            let ops = ir.operations();
+            let kernels = ops.iter().filter_map(|op| op.data().downcast::<KernelSrc>()).collect::<Vec<_>>();
+            let in_order = kernels.iter().filter(|kernel| kernel.source.contains("in the given order")).count();
+            assert_eq!(in_order, usize::from(ordered), "hl={hl}");
+            let orders = kernels.iter().filter(|kernel| kernel.name == "bucket_order").count();
+            assert_eq!(orders, usize::from(ordered), "hl={hl}");
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn only_applies_on_cuda() -> Result<(), IRTrace> {
         for props in [
@@ -618,7 +669,16 @@ mod tests {
         // accumulators of the last two are laid out by slices of rows
         let mut cases = [32, 64, 128, 256, 512].map(|hl| [(hl, 1, 1), (hl, 1, 8)]).concat();
         // and layers with a few outputs, with and without buckets
-        cases.extend([(128, 16, 1), (128, 16, 8), (256, 2, 4), (128, 5, 1), (64, MAX_NARROW_OUTPUTS, 1)]);
+        // (the last two with batch elements in the order of their buckets)
+        cases.extend([
+            (128, 16, 1),
+            (128, 16, 8),
+            (256, 2, 4),
+            (128, 5, 1),
+            (64, MAX_NARROW_OUTPUTS, 1),
+            (256, 16, 8),
+            (512, 16, 4),
+        ]);
 
         for (hl, outputs, buckets) in cases {
             let (ir, inputs) = network(hl, outputs, buckets).unwrap();
