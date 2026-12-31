@@ -1,4 +1,4 @@
-//! Rewrites of matmuls that produce (or are the gradient of) a single value per batch
+//! Rewrites of matmuls that produce (or are the gradient of) a few values per batch
 //! element into pointwise operations and sum reductions, so that they can be fused with
 //! the operations around them rather than going through a GEMM.
 //!
@@ -9,7 +9,7 @@ use bullet_compiler::{
     ir::{NodeId, Op},
     rewriterule,
     tensor::{
-        DType, IRTrace, Tensor, TensorIR,
+        DType, IRTrace, OpType, Size, TType, TValue, Tensor, TensorIR, TensorOp,
         operation::{
             BroadcastAcrossDimension, CABinary, CABinaryOp, GatherRows, GatherRowsBwd, Matmul, ReduceAcrossDimension,
             Reduction, Select, SelectPad, Transpose,
@@ -33,7 +33,94 @@ impl IRTransform for MatmulToFusable {
         ir.transform(RewritePass(SelectPadMatmulToInputGrad))?;
         ir.transform(RewritePass(SelectPadReduceToGather))?;
         ir.transform(RewritePass(MatmulToBroadcastReduce))?;
+        ir.transform(RewritePass(MatmulToNarrow))?;
         ir.transform(EliminateUnusedOperations)
+    }
+}
+
+/// Most outputs for each batch element of a [`NarrowMatmul`], each of which is a sum over warps
+pub const MAX_NARROW_OUTPUTS: usize = 32;
+
+/// A few outputs for each batch element, each the dot product of a row of the (row-major)
+/// weights with that batch element's inputs, i.e. `out[b][n] = sum_i weights[r + n][i] * x[b][i]`.
+/// With buckets the third input is the bucket of each batch element and `r = outputs * bucket`,
+/// otherwise `r = 0`.
+///
+/// It is computed as the inputs are, so that they need not be read back from memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NarrowMatmul {
+    pub batch: Size,
+    /// Inputs for each batch element
+    pub k: Size,
+    pub outputs: usize,
+    pub buckets: Option<usize>,
+}
+
+impl OpType for NarrowMatmul {
+    fn opname(&self) -> String {
+        let Self { batch, k, outputs, buckets } = *self;
+        let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
+        format!("matmul.narrow<{batch:?}, {k:?} -> {outputs}{buckets}>")
+    }
+
+    fn inputs(&self) -> Vec<TType> {
+        let rows = self.outputs * self.buckets.unwrap_or(1);
+        let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * self.k, DType::F32)];
+        inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
+        inputs
+    }
+
+    fn outputs(&self) -> Vec<TType> {
+        vec![TType::new(self.batch * self.outputs, DType::F32)]
+    }
+
+    fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
+        let (TValue::F32(weights), TValue::F32(x)) = (inputs[0], inputs[1]) else { return false };
+        let TValue::F32(out) = &mut outputs[0] else { return false };
+        let k = self.k.get();
+
+        for b in 0..self.batch.get() {
+            let first = match (self.buckets, inputs.get(2)) {
+                (Some(_), Some(TValue::I32(buckets))) => self.outputs * buckets[b] as usize,
+                (None, None) => 0,
+                _ => return false,
+            };
+
+            for n in 0..self.outputs {
+                let row = &weights[(first + n) * k..][..k];
+                out[b * self.outputs + n] = row.iter().zip(&x[b * k..][..k]).map(|(w, x)| w * x).sum();
+            }
+        }
+
+        true
+    }
+
+    fn equals(&self, other: &TensorOp) -> bool {
+        other.downcast::<Self>() == Some(self)
+    }
+}
+
+// Rewrite NxK @ KxB, where N is small, i.e. a layer with few outputs, to a `NarrowMatmul`.
+rewriterule! {
+    rulename MatmulToNarrow on ir
+    rewrites op (mm = [Matmul] (lhs) (rhs))
+    {
+        let (rows, k) = (mm.lhs.rows, mm.lhs.cols);
+
+        if mm.dtype == DType::F32
+            && mm.batch.get() == 1
+            && mm.lhs.col_mjr
+            && mm.rhs.col_mjr
+            && (2..=MAX_NARROW_OUTPUTS).contains(&rows.get())
+            && k.is_multiple_of(CUDA_WARP_SIZE.into())
+        {
+            let (lhs, rhs) = (lhs.id(), rhs.id());
+            let transpose = Transpose { dtype: mm.dtype, rows, cols: k };
+            let narrow = NarrowMatmul { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None };
+            let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
+            ir.replace_operation(op.id(), [weights, rhs], narrow)?;
+            return Ok(true);
+        }
     }
 }
 
@@ -73,8 +160,8 @@ rewriterule! {
     }
 }
 
-/// Rewrite selecting a single output of a matmul, i.e. output buckets, to instead gather
-/// the weights for that output. Looks through any biases and sums of matmuls.
+/// Rewrite selecting a few outputs of a matmul, i.e. output buckets, to instead gather
+/// the weights for those outputs. Looks through any biases and sums of matmuls.
 ///
 /// The gradient of the weights is left as a matmul: fused into a pointwise kernel it would
 /// need an atomic add for every element of the inputs, all into the few elements of the
@@ -86,7 +173,7 @@ impl RewriteRule for SelectMatmulToGather {
         let Some(&select) = op.data().downcast::<Select>() else { return Ok(false) };
         let [values, indices] = op.inputs()[..] else { return Ok(false) };
 
-        if select.dtype != DType::F32 || select.inner != select.divisor {
+        if select.dtype != DType::F32 || (select.inner / select.divisor).get() > MAX_NARROW_OUTPUTS {
             return Ok(false);
         }
 
@@ -141,7 +228,8 @@ fn gather_kind(ir: &TensorIR, node: NodeId, select: &Select) -> Result<Option<Ga
 
 /// Construct `select(node, indices)` for a `node` accepted by [`gather_kind`]
 fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> Result<NodeId, IRTrace> {
-    let Select { dtype, batch, inner: rows, .. } = *select;
+    let Select { dtype, batch, inner: rows, divisor: buckets } = *select;
+    let outputs = rows / buckets;
     let [lhs, rhs] = {
         let inputs = ir.get_op(ir.get_parent_op(node)?)?.inputs();
         [inputs[0], *inputs.last().unwrap()]
@@ -151,12 +239,18 @@ fn gather(ir: &mut TensorIR, node: NodeId, indices: NodeId, select: &Select) -> 
         let cols = mm.lhs.cols;
 
         let lhs = ir.add_op([lhs], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
-        let weights = ir.add_op([lhs, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
-        let mul = ir.add_binary(weights, rhs, CABinary::Mul)?;
-        Ok(ir.add_op([mul], ReduceAcrossDimension::new(dtype, [batch, cols], 1, Reduction::Sum))?[0])
+
+        if outputs.get() == 1 {
+            let weights = ir.add_op([lhs, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
+            let mul = ir.add_binary(weights, rhs, CABinary::Mul)?;
+            Ok(ir.add_op([mul], ReduceAcrossDimension::new(dtype, [batch, cols], 1, Reduction::Sum))?[0])
+        } else {
+            let narrow = NarrowMatmul { batch, k: cols, outputs: outputs.get(), buckets: Some(buckets.get()) };
+            Ok(ir.add_op([lhs, rhs, indices], Ok::<_, IRTrace>(narrow))?[0])
+        }
     } else if ir.parent_op::<BroadcastAcrossDimension>(node)?.is_some() {
         // a single column, so already row-major
-        let gather = GatherRows { dtype, batch, rows, cols: 1.into() };
+        let gather = GatherRows { dtype, batch, rows: buckets, cols: outputs };
         Ok(ir.add_op([lhs, indices], Ok::<_, IRTrace>(gather))?[0])
     } else {
         let lhs = gather(ir, lhs, indices, select)?;
@@ -244,9 +338,9 @@ mod tests {
 
     const BATCH: usize = 64;
 
-    /// Loss and gradients of a dual perspective `(inputs -> hl)x2 -> buckets` network,
-    /// with output bucket selection if `buckets > 1`
-    fn network(hl: usize, buckets: usize) -> Result<(TensorIR, Inputs), IRTrace> {
+    /// Loss and gradients of a dual perspective `(inputs -> hl)x2 -> outputs x buckets` network,
+    /// with output bucket selection if `buckets > 1`, followed by `outputs -> 1` if `outputs > 1`
+    fn network(hl: usize, outputs: usize, buckets: usize) -> Result<(TensorIR, Inputs), IRTrace> {
         const INPUTS: usize = 24;
         const NNZ: usize = 4;
 
@@ -257,9 +351,10 @@ mod tests {
         let targets = builder.new_dense_input("targets", (1, 1));
 
         let l0 = builder.new_affine("l0", INPUTS, hl);
-        let l1 = builder.new_affine("l1", 2 * hl, buckets);
+        let l1 = builder.new_affine("l1", 2 * hl, outputs * buckets);
         let out = l1.forward(l0.forward(stm).screlu().concat(l0.forward(ntm).screlu()));
         let out = if buckets > 1 { out.select(idx) } else { out };
+        let out = if outputs > 1 { builder.new_affine("l2", outputs, 1).forward(out.screlu()) } else { out };
         let loss = out.sigmoid().squared_error(targets).reduce_sum_batch();
 
         let model = builder.inner();
@@ -331,7 +426,7 @@ mod tests {
     /// The rewrites preserve the loss and all gradients, and remove all matmuls other than
     /// the gradients of output bucket weights if the hidden layer size allows for it
     fn check_rewrites(hl: usize, buckets: usize, rewritten: bool) -> Result<(), IRTrace> {
-        let (mut ir, inputs) = network(hl, buckets)?;
+        let (mut ir, inputs) = network(hl, 1, buckets)?;
         let expected = ir.evaluate(inputs.clone())?.unwrap();
         let matmuls = count::<Matmul>(&ir);
         assert_eq!(count::<Select>(&ir), usize::from(buckets > 1));
@@ -358,7 +453,7 @@ mod tests {
     #[test]
     fn single_output() -> Result<(), IRTrace> {
         // the gradient of the hidden layer is Mx1 @ 1xN, which `MatmulToBroadcastMul` handles
-        let (mut ir, inputs) = network(32, 1)?;
+        let (mut ir, inputs) = network(32, 1, 1)?;
         let expected = ir.evaluate(inputs.clone())?.unwrap();
         ir.transform(MatmulToFusable)?;
         ir.check_valid()?;
@@ -383,6 +478,44 @@ mod tests {
         check_rewrites(24, 8, false)
     }
 
+    /// A layer with a few outputs is rewritten to `NarrowMatmul`s (one for each perspective)
+    /// if there are few enough and the inputs are aligned, preserving the loss and gradients
+    fn check_narrow(hl: usize, outputs: usize, buckets: usize, rewritten: bool) -> Result<(), IRTrace> {
+        let (mut ir, inputs) = network(hl, outputs, buckets)?;
+        let expected = ir.evaluate(inputs.clone())?.unwrap();
+
+        ir.transform(MatmulToFusable)?;
+        ir.check_valid()?;
+        assert_eq!(count::<NarrowMatmul>(&ir), if rewritten { 2 } else { 0 });
+
+        for (id, actual) in ir.evaluate(inputs)?.unwrap() {
+            let label = format!("hl={hl} outputs={outputs} buckets={buckets} {id:?}");
+            assert_close(&actual, &expected[&id], &label);
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn narrow_outputs() -> Result<(), IRTrace> {
+        check_narrow(32, 2, 1, true)?;
+        check_narrow(64, 16, 1, true)?;
+        check_narrow(32, MAX_NARROW_OUTPUTS, 1, true)
+    }
+
+    #[test]
+    fn narrow_output_buckets() -> Result<(), IRTrace> {
+        check_narrow(32, 2, 4, true)?;
+        check_narrow(64, 16, 8, true)
+    }
+
+    #[test]
+    fn narrow_limits() -> Result<(), IRTrace> {
+        check_narrow(32, MAX_NARROW_OUTPUTS + 1, 1, false)?;
+        check_narrow(24, 16, 1, false)?;
+        check_narrow(24, 16, 8, false)
+    }
+
     /// If all outputs are needed then the matmul has to be done anyway
     #[test]
     fn select_of_shared_matmul_is_kept() -> Result<(), IRTrace> {
@@ -401,7 +534,9 @@ mod tests {
             let mut ir = if shared { builder.build([out, mm]) } else { builder.build([out]) };
             ir.transform(MatmulToFusable)?;
             assert_eq!(count::<Select>(&ir), usize::from(shared));
-            assert_eq!(count::<Matmul>(&ir), usize::from(shared));
+            // with all of the few outputs computed
+            assert_eq!(count::<Matmul>(&ir), 0);
+            assert_eq!(count::<NarrowMatmul>(&ir), usize::from(shared));
         }
 
         Ok(())
@@ -409,7 +544,7 @@ mod tests {
 
     /// The output layer should end up in the same vectorised kernel as the accumulators
     fn check_fuses(buckets: usize) -> Result<(), IRTrace> {
-        let (mut ir, _) = network(128, buckets)?;
+        let (mut ir, _) = network(128, 1, buckets)?;
         lower(&mut ir, &cuda())?;
 
         // with output buckets, the gradients of each perspective's half of the weights are left as matmuls
@@ -433,6 +568,25 @@ mod tests {
         check_fuses(8)
     }
 
+    /// A layer with a few outputs should be computed in the same kernel as the accumulators,
+    /// with a warp sum for each output of each perspective
+    #[test]
+    fn narrow_outputs_fuse() -> Result<(), IRTrace> {
+        for buckets in [1, 8] {
+            let (mut ir, _) = network(128, 16, buckets)?;
+            lower(&mut ir, &cuda())?;
+            assert_eq!(count::<NarrowMatmul>(&ir), 0, "buckets={buckets}");
+
+            let is_forward =
+                |src: &str| src.contains("reinterpret_cast<float4*>") && src.matches("__shfl").count() == 32;
+            let ops = ir.operations();
+            let kernels = ops.iter().filter_map(|op| op.data().downcast::<KernelSrc>());
+            assert_eq!(kernels.filter(|kernel| is_forward(&kernel.source)).count(), 1, "buckets={buckets}");
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn only_applies_on_cuda() -> Result<(), IRTrace> {
         for props in [
@@ -440,7 +594,7 @@ mod tests {
             DeviceProps::testing(Dialect::CudaHip, None, false),
             DeviceProps::testing(Dialect::Msl, Some(32), false),
         ] {
-            let (mut ir, _) = network(32, 8)?;
+            let (mut ir, _) = network(32, 1, 8)?;
             lower(&mut ir, &props)?;
             assert!(count::<Matmul>(&ir) > 0, "{props:?}");
         }
@@ -462,26 +616,29 @@ mod tests {
 
         // reductions are over 1, 2, and 4 element vectors respectively, and the
         // accumulators of the last two are laid out by slices of rows
-        for hl in [32, 64, 128, 256, 512] {
-            for buckets in [1, 8] {
-                let (ir, inputs) = network(hl, buckets).unwrap();
-                let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
+        let mut cases = [32, 64, 128, 256, 512].map(|hl| [(hl, 1, 1), (hl, 1, 8)]).concat();
+        // and layers with a few outputs, with and without buckets
+        cases.extend([(128, 16, 1), (128, 16, 8), (256, 2, 4)]);
 
-                let mut bufs = BTreeMap::new();
-                for (id, value) in inputs {
-                    bufs.insert(id, Buffer::from_host(&device, &value)?);
-                }
-                for (&id, value) in &expected {
-                    bufs.insert(id, Buffer::zeroed(&device, value.dtype(), value.size())?);
-                }
+        for (hl, outputs, buckets) in cases {
+            let (ir, inputs) = network(hl, outputs, buckets).unwrap();
+            let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
 
-                let mut func = Function::new(device.clone(), ir).unwrap();
-                func.prealloc()?;
-                func.execute(stream.clone(), &bufs)?.value()?;
+            let mut bufs = BTreeMap::new();
+            for (id, value) in inputs {
+                bufs.insert(id, Buffer::from_host(&device, &value)?);
+            }
+            for (&id, value) in &expected {
+                bufs.insert(id, Buffer::zeroed(&device, value.dtype(), value.size())?);
+            }
 
-                for (id, value) in expected {
-                    assert_close(&bufs[&id].to_host()?, &value, &format!("hl={hl} buckets={buckets} {id:?}"));
-                }
+            let mut func = Function::new(device.clone(), ir).unwrap();
+            func.prealloc()?;
+            func.execute(stream.clone(), &bufs)?.value()?;
+
+            for (id, value) in expected {
+                let label = format!("hl={hl} outputs={outputs} buckets={buckets} {id:?}");
+                assert_close(&bufs[&id].to_host()?, &value, &label);
             }
         }
 
