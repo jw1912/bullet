@@ -9,7 +9,10 @@ use bullet_compiler::tensor::{
     },
 };
 
-use crate::runtime::{CUDA_WARP_SIZE, DeviceProps};
+use crate::{
+    rewrites::NarrowMatmul,
+    runtime::{CUDA_WARP_SIZE, DeviceProps},
+};
 
 use super::{
     PointwiseBuf, PointwiseBuilder, PointwiseIR,
@@ -144,6 +147,19 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (gather.gathered_size(), Size::from(1))
+        } else if let Some(narrow) = data.downcast::<NarrowMatmul>() {
+            let buckets_input = narrow.buckets.is_none() || ir.is_input(op.inputs()[2])?;
+
+            if !props.supports_warp_sum()
+                || !ir.is_output(op.outputs()[0])
+                || !ir.is_input(op.inputs()[0])?
+                || !buckets_input
+            {
+                return Ok(None);
+            }
+
+            // the outputs of each batch element are summed over whole warps
+            (narrow.batch * narrow.k, narrow.k / CUDA_WARP_SIZE.into())
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             if reduce.reduction() != Reduction::Sum || !ir.is_output(op.outputs()[0]) {
                 return Ok(None);
@@ -370,6 +386,28 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             out_buf_map.get(&out).unwrap().gather_rows_bwd(indices, values, *gather);
 
             handled_writes.insert(out);
+        } else if let Some(narrow) = data.downcast::<NarrowMatmul>() {
+            let out = op.outputs()[0];
+            let weights = *inp_buf_map.get(&op.inputs()[0]).unwrap();
+            let Some(x) = get_val(op.inputs()[1], &mapping)? else { return Ok(None) };
+            let dest = *out_buf_map.get(&out).unwrap();
+            handled_writes.insert(out);
+
+            // with the vector of inputs `i` of batch element `b`
+            let k = i32::try_from(narrow.k.get() / p2actual).unwrap();
+            let outputs = i32::try_from(narrow.outputs).unwrap();
+            let (b, i) = builder.tid().div_rem(k);
+            let first = narrow.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
+
+            for n in 0..outputs {
+                let idx = match first {
+                    Some(first) => (first + n) * k + i,
+                    None => i + n * k,
+                };
+
+                let w = weights.read(idx, p2size);
+                dest.warp_sum_atomic_add(b * outputs + n, w * x);
+            }
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
