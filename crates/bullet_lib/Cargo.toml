@@ -70,3 +70,8 @@ harness = false
 name = "advanced"
 path = "../../benches/advanced.rs"
 harness = false
+
+[[bench]]
+name = "advanced_nobuckets"
+path = "../../benches/advanced_nobuckets.rs"
+harness = false
