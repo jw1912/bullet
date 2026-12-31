@@ -10,7 +10,7 @@ use bullet_compiler::tensor::{
 };
 
 use crate::{
-    rewrites::NarrowMatmul,
+    rewrites::{NarrowMatmul, NarrowMatmulBwd},
     runtime::{CUDA_WARP_SIZE, DeviceProps},
 };
 
@@ -160,6 +160,18 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
             // the outputs of each batch element are summed over whole warps
             (narrow.batch * narrow.k, narrow.k / CUDA_WARP_SIZE.into())
+        } else if let Some(bwd) = data.downcast::<NarrowMatmulBwd>() {
+            // the weights, gradients and any buckets are read directly
+            let mut read_directly = true;
+            for &input in op.inputs() {
+                read_directly &= ir.is_input(input)?;
+            }
+
+            if !read_directly {
+                return Ok(None);
+            }
+
+            (bwd.batch * bwd.k, bwd.k)
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             if reduce.reduction() != Reduction::Sum || !ir.is_output(op.outputs()[0]) {
                 return Ok(None);
@@ -414,6 +426,31 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             });
 
             dest.warp_sums_atomic_add(b * outputs, &vals.collect::<Vec<_>>());
+        } else if let Some(bwd) = data.downcast::<NarrowMatmulBwd>() {
+            let weights = *inp_buf_map.get(&op.inputs()[0]).unwrap();
+            let grad = *inp_buf_map.get(&op.inputs()[1]).unwrap();
+
+            // with the vector of inputs `i` of batch element `b`
+            let k = i32::try_from(bwd.k.get() / p2actual).unwrap();
+            let outputs = i32::try_from(bwd.outputs).unwrap();
+            let (b, i) = builder.tid().div_rem(k);
+            let first = bwd.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
+
+            let mut sum = None;
+            for n in 0..outputs {
+                let idx = match first {
+                    Some(first) => (first + n) * k + i,
+                    None => i + n * k,
+                };
+
+                // the weights are shared by all batch elements, and the gradients by all inputs
+                let g = grad.read_cached(b * outputs + n, 0);
+                let g = if p2size > 0 { g.broadcast(p2size) } else { g };
+                let term = weights.read_cached(idx, p2size) * g;
+                sum = Some(sum.map_or(term, |sum| sum + term));
+            }
+
+            mapping.insert(op.outputs()[0], sum.unwrap());
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };

@@ -113,7 +113,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
         PointwiseOp::SumRows(i) => Some(format!("sum{i} += IN1;")),
         PointwiseOp::Div => Some("const int OUT1 = IN1 / IN2;".into()),
         PointwiseOp::Rem => Some("const int OUT1 = IN1 % IN2;".into()),
-        PointwiseOp::Read(io) => {
+        PointwiseOp::Read(io) | PointwiseOp::ReadCached(io) => {
             let ty = tystr(io.buf_ty);
             if io.p2size == 0 {
                 Some(format!("const {ty} OUT1 = IN1[IN2];"))
