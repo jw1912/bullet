@@ -568,8 +568,8 @@ mod tests {
         check_fuses(8)
     }
 
-    /// A layer with a few outputs should be computed in the same kernel as the accumulators,
-    /// with a warp sum for each output of each perspective
+    /// A layer with a few outputs should be computed in the same kernel as the accumulators, with
+    /// the warp sums of all outputs of each perspective added by a single atomic
     #[test]
     fn narrow_outputs_fuse() -> Result<(), IRTrace> {
         for buckets in [1, 8] {
@@ -578,7 +578,7 @@ mod tests {
             assert_eq!(count::<NarrowMatmul>(&ir), 0, "buckets={buckets}");
 
             let is_forward =
-                |src: &str| src.contains("reinterpret_cast<float4*>") && src.matches("__shfl").count() == 32;
+                |src: &str| src.contains("reinterpret_cast<float4*>") && src.matches("atomicAdd").count() == 2;
             let ops = ir.operations();
             let kernels = ops.iter().filter_map(|op| op.data().downcast::<KernelSrc>());
             assert_eq!(kernels.filter(|kernel| is_forward(&kernel.source)).count(), 1, "buckets={buckets}");
@@ -618,7 +618,7 @@ mod tests {
         // accumulators of the last two are laid out by slices of rows
         let mut cases = [32, 64, 128, 256, 512].map(|hl| [(hl, 1, 1), (hl, 1, 8)]).concat();
         // and layers with a few outputs, with and without buckets
-        cases.extend([(128, 16, 1), (128, 16, 8), (256, 2, 4)]);
+        cases.extend([(128, 16, 1), (128, 16, 8), (256, 2, 4), (128, 5, 1), (64, MAX_NARROW_OUTPUTS, 1)]);
 
         for (hl, outputs, buckets) in cases {
             let (ir, inputs) = network(hl, outputs, buckets).unwrap();

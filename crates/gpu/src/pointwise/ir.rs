@@ -184,6 +184,31 @@ impl PointwiseIR {
         self.accumulate(buf, idx, val, PointwiseOp::WarpSumAtomicAdd)
     }
 
+    /// Same as [`PointwiseIR::warp_sum_atomic_add`] for each of `vals`, into consecutive
+    /// elements starting from `idx`
+    pub fn warp_sums_atomic_add(&mut self, buf: NodeId, idx: NodeId, vals: &[NodeId]) -> Result<(), IRError> {
+        if !self.size.is_multiple_of(CUDA_WARP_SIZE.into()) {
+            return Err("Warp sums require whole warps!".into());
+        }
+
+        let count = u8::try_from(vals.len()).ok().filter(|&x| x > 0 && usize::from(x) <= CUDA_WARP_SIZE);
+        let Some(count) = count else { return Err("Unsupported number of warp sums!".into()) };
+
+        let mut io = None;
+        for &val in vals {
+            let this = self.accumulated_io(buf, idx, val)?;
+            if io.is_some_and(|io| io != this) {
+                return Err("Mismatched types!".into());
+            }
+            io = Some(this);
+        }
+
+        self.written_to.insert(buf);
+        self.needs_zero.insert(buf);
+        let inputs = [buf, idx].into_iter().chain(vals.iter().copied()).collect::<Vec<_>>();
+        self.ir.add_op(inputs, PointwiseOp::WarpSumsAtomicAdd(io.unwrap(), count)).map(|_| ())
+    }
+
     fn accumulate(
         &mut self,
         buf: NodeId,
@@ -191,6 +216,13 @@ impl PointwiseIR {
         val: NodeId,
         op: impl FnOnce(MemIO) -> PointwiseOp,
     ) -> Result<(), IRError> {
+        let io = self.accumulated_io(buf, idx, val)?;
+        self.written_to.insert(buf);
+        self.needs_zero.insert(buf);
+        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
+    }
+
+    fn accumulated_io(&self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<MemIO, IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -207,11 +239,7 @@ impl PointwiseIR {
             return Err("Mismatched buffer and value types!".into());
         }
 
-        let io = MemIO { buf_ty, p2size };
-
-        self.written_to.insert(buf);
-        self.needs_zero.insert(buf);
-        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
+        Ok(MemIO { buf_ty, p2size })
     }
 
     pub fn broadcast(&mut self, node: NodeId, p2size: u8) -> Result<NodeId, IRError> {
@@ -515,7 +543,8 @@ const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * 
                     &data => code_str(data, self.size, props).unwrap(),
                 };
 
-                for (i, &id) in op.inputs().iter().enumerate() {
+                // in reverse, so that e.g. `IN1` doesn't replace the start of `IN10`
+                for (i, &id) in op.inputs().iter().enumerate().rev() {
                     src = src.replace(&format!("IN{}", i + 1), &name(id));
                 }
 
@@ -605,6 +634,9 @@ const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * 
                 }
                 P::WarpSumAtomicAdd(io) => {
                     cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);
+                }
+                P::WarpSumsAtomicAdd(io, count) => {
+                    cost += (usize::from(count) * estcost(io.buf_ty.bytes(), 0)).div_ceil(CUDA_WARP_SIZE);
                 }
                 P::GatherRows { ty, p2size, .. } => {
                     let bytes_per_thread = ty.bytes() * 2usize.pow(u32::from(p2size));

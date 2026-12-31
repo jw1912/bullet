@@ -162,6 +162,14 @@ impl<'a> PointwiseBuf<'a> {
         self.builder.ir().warp_sum_atomic_add(self.node, idx, val.node).unwrap();
     }
 
+    /// Same as [`PointwiseBuf::warp_sum_atomic_add`] for each of `vals`, into consecutive
+    /// elements starting from `idx`, which is cheaper than summing each separately
+    pub fn warp_sums_atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, vals: &[PointwiseNode<'a>]) {
+        let idx = self.index(idx);
+        let vals = vals.iter().map(|x| x.node).collect::<Vec<_>>();
+        self.builder.ir().warp_sums_atomic_add(self.node, idx, &vals).unwrap();
+    }
+
     /// Apply `gather(self, indices)`, where `self` holds the matrix and `indices` the
     /// row for each batch element, and this thread produces the chunk of the output
     /// selected by its thread ID
