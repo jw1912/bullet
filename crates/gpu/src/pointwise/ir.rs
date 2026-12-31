@@ -105,6 +105,22 @@ impl PointwiseIR {
     }
 
     pub fn read(&mut self, buf: NodeId, idx: NodeId, p2size: u8) -> Result<NodeId, IRError> {
+        self.read_with(buf, idx, p2size, PointwiseOp::Read)
+    }
+
+    /// Same as [`PointwiseIR::read`], of data shared by many threads, which therefore counts
+    /// for little in the memory cost, see [`PointwiseIR::estimate_memory_cost`]
+    pub fn read_cached(&mut self, buf: NodeId, idx: NodeId, p2size: u8) -> Result<NodeId, IRError> {
+        self.read_with(buf, idx, p2size, PointwiseOp::ReadCached)
+    }
+
+    fn read_with(
+        &mut self,
+        buf: NodeId,
+        idx: NodeId,
+        p2size: u8,
+        op: impl FnOnce(MemIO) -> PointwiseOp,
+    ) -> Result<NodeId, IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -116,7 +132,7 @@ impl PointwiseIR {
         let io = MemIO { buf_ty, p2size };
 
         self.read_from.insert(buf);
-        self.ir.add_op([buf, idx], PointwiseOp::Read(io)).map(|x| x[0])
+        self.ir.add_op([buf, idx], op(io)).map(|x| x[0])
     }
 
     pub fn conditional_read(
@@ -679,6 +695,10 @@ const int OUT1 = {buf}[{laid_out} / {per}] * {per} + {laid_out} % {per};"
                 P::Read(io) | P::Write(io) | P::AtomicAdd(io) | P::ConditionalRead(io, _) => {
                     let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
                     cost += estcost(bytes_per_thread, io.p2size);
+                }
+                P::ReadCached(io) => {
+                    let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
+                    cost += estcost(bytes_per_thread, io.p2size).div_ceil(CUDA_WARP_SIZE);
                 }
                 P::WarpSumAtomicAdd(io) => {
                     cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);

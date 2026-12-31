@@ -24,6 +24,8 @@ pub struct MemIO {
 pub enum PointwiseOp {
     Buffer(DType, Size),
     Read(MemIO),
+    /// Same as `Read`, of data shared by many threads, so (mostly) read from cache
+    ReadCached(MemIO),
     ConditionalRead(MemIO, DValue),
     Write(MemIO),
     #[allow(unused)]
@@ -103,7 +105,7 @@ impl Operation<PType> for PointwiseOp {
 
     fn inputs(&self) -> Vec<PType> {
         match *self {
-            Self::Read(io) => {
+            Self::Read(io) | Self::ReadCached(io) => {
                 vec![PType::Pointer(io.buf_ty), PType::Variable { ty: DType::I32, p2size: 0 }]
             }
             Self::ConditionalRead(io, _) => {
@@ -147,7 +149,7 @@ impl Operation<PType> for PointwiseOp {
     fn outputs(&self) -> Vec<PType> {
         match *self {
             Self::Buffer(ty, _) => vec![PType::Pointer(ty)],
-            Self::Read(io) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
+            Self::Read(io) | Self::ReadCached(io) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
             Self::ConditionalRead(io, _) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
             Self::Write(_)
             | Self::AtomicAdd(_)

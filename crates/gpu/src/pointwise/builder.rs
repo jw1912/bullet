@@ -127,6 +127,13 @@ impl<'a> PointwiseBuf<'a> {
         PointwiseNode { builder: self.builder, node }
     }
 
+    /// Same as [`PointwiseBuf::read`], of data shared by many threads, so (mostly) read from cache
+    pub fn read_cached(self, idx: impl CoercesToPointwiseNode<'a>, p2size: u8) -> PointwiseNode<'a> {
+        let idx = self.index(idx);
+        let node = self.builder.add(|ir| ir.read_cached(self.node, idx, p2size));
+        PointwiseNode { builder: self.builder, node }
+    }
+
     pub fn conditional_read(
         self,
         idx: impl CoercesToPointwiseNode<'a>,

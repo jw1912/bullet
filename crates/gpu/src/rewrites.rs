@@ -37,6 +37,7 @@ impl IRTransform for MatmulToFusable {
         ir.transform(RewritePass(SelectPadReduceToGather))?;
         ir.transform(RewritePass(MatmulToBroadcastReduce))?;
         ir.transform(RewritePass(MatmulToNarrow))?;
+        ir.transform(RewritePass(MatmulToNarrowBwd))?;
         ir.transform(EliminateUnusedOperations)
     }
 }
@@ -114,6 +115,68 @@ impl OpType for NarrowMatmul {
     }
 }
 
+/// Gradient of the inputs of a [`NarrowMatmul`], i.e. `out[b][i] = sum_n weights[r + n][i] * grad[b][n]`,
+/// with the same weights, buckets and `r` as it.
+///
+/// It is computed where the gradient of the inputs is used, so that it need not be written to memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NarrowMatmulBwd {
+    pub batch: Size,
+    /// Inputs for each batch element
+    pub k: Size,
+    pub outputs: usize,
+    pub buckets: Option<usize>,
+}
+
+impl OpType for NarrowMatmulBwd {
+    fn opname(&self) -> String {
+        let Self { batch, k, outputs, buckets } = *self;
+        let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
+        format!("matmul.narrow.bwd<{batch:?}, {k:?} -> {outputs}{buckets}>")
+    }
+
+    fn inputs(&self) -> Vec<TType> {
+        let rows = self.outputs * self.buckets.unwrap_or(1);
+        let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * self.outputs, DType::F32)];
+        inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
+        inputs
+    }
+
+    fn outputs(&self) -> Vec<TType> {
+        vec![TType::new(self.batch * self.k, DType::F32)]
+    }
+
+    fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
+        let (TValue::F32(weights), TValue::F32(grad)) = (inputs[0], inputs[1]) else { return false };
+        let TValue::F32(out) = &mut outputs[0] else { return false };
+        let k = self.k.get();
+
+        for b in 0..self.batch.get() {
+            let first = match (self.buckets, inputs.get(2)) {
+                (Some(_), Some(TValue::I32(buckets))) => self.outputs * buckets[b] as usize,
+                (None, None) => 0,
+                _ => return false,
+            };
+
+            let out = &mut out[b * k..][..k];
+            out.fill(0.0);
+
+            for n in 0..self.outputs {
+                let g = grad[b * self.outputs + n];
+                for (o, w) in out.iter_mut().zip(&weights[(first + n) * k..][..k]) {
+                    *o += w * g;
+                }
+            }
+        }
+
+        true
+    }
+
+    fn equals(&self, other: &TensorOp) -> bool {
+        other.downcast::<Self>() == Some(self)
+    }
+}
+
 // Rewrite NxK @ KxB, where N is small, i.e. a layer with few outputs, to a `NarrowMatmul`.
 rewriterule! {
     rulename MatmulToNarrow on ir
@@ -133,6 +196,31 @@ rewriterule! {
             let narrow = NarrowMatmul { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None, ordered: false };
             let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
             ir.replace_operation(op.id(), [weights, rhs], narrow)?;
+            return Ok(true);
+        }
+    }
+}
+
+// Rewrite KxN @ NxB with a row-major lhs, where N is small, i.e. the gradient of the inputs of a
+// layer with few outputs, to a `NarrowMatmulBwd`.
+rewriterule! {
+    rulename MatmulToNarrowBwd on ir
+    rewrites op (mm = [Matmul] (lhs) (rhs))
+    {
+        let (k, rows) = (mm.lhs.rows, mm.lhs.cols);
+
+        if mm.dtype == DType::F32
+            && mm.batch.get() == 1
+            && !mm.lhs.col_mjr
+            && mm.rhs.col_mjr
+            && (2..=MAX_NARROW_OUTPUTS).contains(&rows.get())
+        {
+            let (lhs, rhs) = (lhs.id(), rhs.id());
+            // the same as the transpose of the weights for the `NarrowMatmul`
+            let transpose = Transpose { dtype: mm.dtype, rows, cols: k };
+            let bwd = NarrowMatmulBwd { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None };
+            let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
+            ir.replace_operation(op.id(), [weights, rhs], bwd)?;
             return Ok(true);
         }
     }
@@ -290,7 +378,7 @@ fn gather(
     }
 }
 
-// Gradient of the inputs of a matmul when a single output is selected
+// Gradient of the inputs of a matmul when a few outputs are selected
 rewriterule! {
     rulename SelectPadMatmulToInputGrad on ir
     rewrites op (mm = [Matmul] (weights) (pad = [SelectPad] (grad) (indices)))
@@ -298,21 +386,29 @@ rewriterule! {
         let SelectPad { dtype, batch, inner: rows, divisor } = *pad;
         let cols = mm.lhs.rows;
 
-        if dtype == DType::F32
-            && rows == divisor
+        let outputs = rows / divisor;
+        let valid = dtype == DType::F32
             && mm.batch.get() == 1
             && !mm.lhs.col_mjr
             && mm.rhs.col_mjr
             && mm.rhs.rows == rows
-            && mm.rhs.cols == batch
-            && cols.is_multiple_of(CUDA_WARP_SIZE.into())
-        {
+            && mm.rhs.cols == batch;
+
+        if valid && outputs.get() == 1 && cols.is_multiple_of(CUDA_WARP_SIZE.into()) {
             let (weights, grad, indices) = (weights.id(), grad.id(), indices.id());
             let weights = ir.add_op([weights], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
             let weights = ir.add_op([weights, indices], Ok::<_, IRTrace>(GatherRows { dtype, batch, rows, cols }))?[0];
             let grad = ir.add_broadcast(grad, [batch, 1.into()], 1, cols)?;
             let mul = CABinaryOp::new(ir.get_node(grad)?.ty(), CABinary::Mul);
             ir.replace_operation(op.id(), [weights, grad], mul)?;
+            return Ok(true);
+        }
+
+        if valid && (2..=MAX_NARROW_OUTPUTS).contains(&outputs.get()) {
+            let (weights, grad, indices) = (weights.id(), grad.id(), indices.id());
+            let weights = ir.add_op([weights], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
+            let bwd = NarrowMatmulBwd { batch, k: cols, outputs: outputs.get(), buckets: Some(divisor.get()) };
+            ir.replace_operation(op.id(), [weights, grad, indices], bwd)?;
             return Ok(true);
         }
     }
@@ -469,7 +565,8 @@ mod tests {
             assert!(only_weight_grad_matmuls(&ir)?);
             assert_eq!(count::<Matmul>(&ir) > 0, buckets > 1);
         } else {
-            assert_eq!(count::<Matmul>(&ir), matmuls);
+            // other than the gradients of the inputs, over the (padded) gradients of all buckets
+            assert_eq!(count::<Matmul>(&ir) + count::<NarrowMatmulBwd>(&ir), matmuls);
         }
 
         assert_eq!(count::<Select>(&ir), usize::from(buckets > 1 && !rewritten));
@@ -509,8 +606,9 @@ mod tests {
         check_rewrites(24, 8, false)
     }
 
-    /// A layer with a few outputs is rewritten to `NarrowMatmul`s (one for each perspective)
-    /// if there are few enough and the inputs are aligned, preserving the loss and gradients
+    /// A layer with a few outputs is rewritten to `NarrowMatmul`s (one for each perspective) if there
+    /// are few enough and the inputs are aligned, and the gradients of its inputs to `NarrowMatmulBwd`s
+    /// if there are few enough, preserving the loss and gradients
     fn check_narrow(hl: usize, outputs: usize, buckets: usize, rewritten: bool) -> Result<(), IRTrace> {
         let (mut ir, inputs) = network(hl, outputs, buckets)?;
         let expected = ir.evaluate(inputs.clone())?.unwrap();
@@ -518,6 +616,8 @@ mod tests {
         ir.transform(MatmulToFusable)?;
         ir.check_valid()?;
         assert_eq!(count::<NarrowMatmul>(&ir), if rewritten { 2 } else { 0 });
+        // the gradients of the inputs need no alignment
+        assert_eq!(count::<NarrowMatmulBwd>(&ir), if outputs <= MAX_NARROW_OUTPUTS { 2 } else { 0 });
 
         for (id, actual) in ir.evaluate(inputs)?.unwrap() {
             let label = format!("hl={hl} outputs={outputs} buckets={buckets} {id:?}");
@@ -633,6 +733,33 @@ mod tests {
             assert_eq!(in_order, usize::from(ordered), "hl={hl}");
             let orders = kernels.iter().filter(|kernel| kernel.name == "bucket_order").count();
             assert_eq!(orders, usize::from(ordered), "hl={hl}");
+        }
+
+        Ok(())
+    }
+
+    /// The gradients of the inputs of a layer with a few outputs are computed in the sparse backward
+    /// that uses them (which therefore reads the weights of that layer), rather than written to memory
+    #[test]
+    fn narrow_input_grads_fuse() -> Result<(), IRTrace> {
+        for buckets in [1, 8] {
+            let (hl, outputs) = (128, 16);
+            let (mut ir, _) = network(hl, outputs, buckets)?;
+            lower(&mut ir, &cuda())?;
+            assert_eq!(count::<NarrowMatmulBwd>(&ir), 0, "buckets={buckets}");
+            // no matmul computes the gradients of the inputs of the layer
+            let input_grad = |op: &Op<Tensor>| {
+                op.data().downcast::<Matmul>().is_some_and(|mm| mm.lhs.rows.get() == hl && mm.rhs.cols.get() == BATCH)
+            };
+            assert!(!ir.operations().iter().any(input_grad), "buckets={buckets}");
+
+            let ops = ir.operations();
+            let kernels = ops.iter().filter_map(|op| op.data().downcast::<KernelSrc>());
+            let backwards =
+                kernels.filter(|kernel| kernel.source.contains("__shared__ float stage")).collect::<Vec<_>>();
+            assert_eq!(backwards.len(), 1, "buckets={buckets}");
+            let weights = TType::new(hl * outputs * buckets, DType::F32);
+            assert!(backwards[0].inputs.contains(&weights), "buckets={buckets}");
         }
 
         Ok(())
