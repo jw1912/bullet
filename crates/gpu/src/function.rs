@@ -26,6 +26,7 @@ use crate::{
     buffer::{Buffer, SyncOnDrop, SyncOnValue},
     kernel::KernelSrc,
     pointwise::{
+        order::CodegenBucketOrder,
         sparse::{CodegenSortSparseIndices, SplitSparseMatmulBwd},
         transforms::{CodegenPointwise, FusePointwise, LowerPointwise},
         write::tystr,
@@ -304,6 +305,7 @@ pub(crate) fn lower(ir: &mut TensorIR, props: &DeviceProps) -> Result<(), IRTrac
     ir.transform(LowerPointwise(props.clone()))?;
     ir.transform(CodegenPointwise(props.clone()))?;
     ir.transform(CodegenSortSparseIndices)?;
+    ir.transform(CodegenBucketOrder)?;
     ir.transform(CodegenReduction(props.clone()))
 }
 

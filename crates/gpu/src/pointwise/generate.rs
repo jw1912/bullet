@@ -148,13 +148,13 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
             (gather.gathered_size(), Size::from(1))
         } else if let Some(narrow) = data.downcast::<NarrowMatmul>() {
-            let buckets_input = narrow.buckets.is_none() || ir.is_input(op.inputs()[2])?;
+            // the weights, and any buckets and order, are read directly
+            let mut read_directly = true;
+            for (i, &input) in op.inputs().iter().enumerate() {
+                read_directly &= i == 1 || ir.is_input(input)?;
+            }
 
-            if !props.supports_warp_sum()
-                || !ir.is_output(op.outputs()[0])
-                || !ir.is_input(op.inputs()[0])?
-                || !buckets_input
-            {
+            if !props.supports_warp_sum() || !ir.is_output(op.outputs()[0]) || !read_directly {
                 return Ok(None);
             }
 
@@ -398,6 +398,11 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let outputs = i32::try_from(narrow.outputs).unwrap();
             let (b, i) = builder.tid().div_rem(k);
             let first = narrow.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
+
+            if narrow.ordered {
+                let order = inp_buf_map.get(op.inputs().last().unwrap()).unwrap();
+                builder.ir().order_by(order.node(), usize::try_from(k).unwrap()).unwrap();
+            }
 
             let vals = (0..outputs).map(|n| {
                 let idx = match first {
