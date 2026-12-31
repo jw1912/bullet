@@ -2,34 +2,26 @@ mod dataloader;
 pub mod events;
 pub mod logger;
 mod schedule;
+mod step_runner;
 
 pub use dataloader::{DataLoader, DataLoadingError, HostPool, PreparedBatchHost};
 pub use events::TrainingEvent;
 pub use schedule::{Step, TrainingSchedule, TrainingSteps};
+pub use step_runner::{BatchSlot, StepRunner, StepSync};
 
 use std::{
-    collections::BTreeMap,
     sync::{Arc, mpsc},
     thread,
     time::Instant,
 };
 
-use bullet_compiler::{
-    ir::NodeId,
-    model::Layout,
-    tensor::{DType, IRTrace, TValue},
-};
+use bullet_compiler::tensor::IRTrace;
 use bullet_gpu::{
-    buffer::{Buffer, DeviceScalar, PinnedBuffer, SyncOnValue},
-    function::Function,
-    graph::Graph,
+    buffer::{Buffer, PinnedBuffer, SyncOnValue},
     runtime::{self, Device, Gpu},
 };
 
-use crate::{
-    model::TensorMap,
-    optimiser::{Optimiser, OptimiserState, OptimiserUpdateSync},
-};
+use crate::optimiser::{Optimiser, OptimiserState};
 
 #[cfg(not(any(feature = "cuda", feature = "rocm", feature = "metal")))]
 pub type DefaultDevice = Device<runtime::mock::MockGpu>;
@@ -60,22 +52,12 @@ impl<G: Gpu> From<DataLoadingError> for TrainingError<G> {
     }
 }
 
-/// One of the two sets of device buffers that batches are alternately copied to
-struct BatchSlot<'a, G: Gpu> {
-    batch: TensorMap<G>,
-    /// Everything the backward pass uses, including `batch`
-    tensors: BTreeMap<NodeId, Arc<Buffer<G>>>,
-    /// Backward pass on this batch, if the device supports capturing it
-    graph: Option<Graph<G, &'a Function<G>>>,
-}
-
 /// A step that has been queued on the device, and may still be running.
 /// Dropping this also waits for the step to finish.
 struct QueuedStep<'a, G: Gpu> {
     step: Step,
     learning_rate: f32,
-    backward: SyncOnValue<G, &'a Function<G>>,
-    update: OptimiserUpdateSync<G>,
+    sync: StepSync<'a, G>,
     loss: SyncOnValue<G, PinnedBuffer<G>>,
     sq_norms: Option<SyncOnValue<G, PinnedBuffer<G>>>,
 }
@@ -90,8 +72,7 @@ struct FinishedStep {
 impl<G: Gpu> QueuedStep<'_, G> {
     /// Wait for this step (but not any that were queued after it) to finish
     fn finish(self, pool: &HostPool<G>) -> Result<FinishedStep, G::Error> {
-        self.backward.value()?;
-        self.update.sync()?;
+        self.sync.finish()?;
 
         let read = |buf: SyncOnValue<G, PinnedBuffer<G>>| -> Result<Vec<f32>, G::Error> {
             let buf = buf.value()?;
@@ -214,47 +195,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         })
     });
 
-    let defn = optimiser.definition();
-    let (func, gmap, norms) = defn
-        .lower_backward(&Default::default(), steps.batch_size, schedule.track_grad_norms, false)
-        .map_err(TrainingError::CompilingBackwards)?;
-    let map = func.map();
-    let mut backwards = Function::new(device.clone(), func.ir().clone()).map_err(TrainingError::CompilingBackwards)?;
-    backwards.prealloc().map_err(TrainingError::Unexpected)?;
-
-    let mut tensor_map = BTreeMap::new();
-
-    let mut gradients = BTreeMap::new();
-    for (mid, (name, _)) in defn.ir().weights() {
-        let tid = *map.get(mid).unwrap();
-        let gid = *gmap.get(mid).unwrap();
-
-        let ty = defn.ir().node(*mid).ty();
-        let Layout::Dense(dtype) = ty.layout() else { unreachable!() };
-        let size = ty.shape().size();
-        let grad = Buffer::zeroed(&device, dtype, size).map_err(TrainingError::Unexpected)?;
-
-        tensor_map.insert(tid, optimiser.weights().get(name).unwrap().clone());
-        tensor_map.insert(gid, grad.clone());
-
-        gradients.insert(name.clone(), grad);
-    }
-
-    // squared gradient norms
-    let norms = if let Some(norms) = norms {
-        let buf = Buffer::zeroed(&device, DType::F32, norms.names.len()).map_err(TrainingError::Unexpected)?;
-        tensor_map.insert(norms.acc, buf.clone());
-        Some((norms.names, buf))
-    } else {
-        None
-    };
-
-    let tgf = TValue::F32(vec![1.0 / steps.batch_size as f32]);
-    let tgf = Buffer::from_host(&device, &tgf).map_err(TrainingError::Unexpected)?;
-    let mut tlr = DeviceScalar::<G, f32>::zeroed(&device).map_err(TrainingError::Unexpected)?;
-    let loss = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(TrainingError::Unexpected)?;
-
-    tensor_map.insert(*map.get(&defn.loss().unwrap()).unwrap(), loss.clone());
+    let runner = StepRunner::new(optimiser, steps.batch_size, schedule.track_grad_norms)?;
 
     let first_batch = match receiver.recv() {
         Ok(batch) => batch,
@@ -273,34 +214,10 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         .map_err(TrainingError::Unexpected)?;
 
     let copy_stream = device.new_stream().map_err(TrainingError::Unexpected)?;
-    let compute_stream = device.new_stream().map_err(TrainingError::Unexpected)?;
+    let compute_stream = runner.stream();
 
-    let new_slot = |batch: TensorMap<G>| {
-        let inputs = defn.ir().inputs().iter();
-        let inputs = inputs.map(|(mid, name)| (*map.get(mid).unwrap(), batch.get(name).unwrap().clone()));
-        let tensors = tensor_map.clone().into_iter().chain(inputs).collect();
-        BatchSlot { batch, tensors, graph: None }
-    };
-
-    let mut current = new_slot(batch);
-    let mut next = new_slot(next_batch);
-
-    // Launching a whole graph at once avoids the gaps between launching each kernel individually
-    let use_graphs = props.supports_graphs() && std::env::var("BULLET_CUDA_GRAPH").map_or(true, |x| x != "0");
-
-    if use_graphs {
-        // Anything that gets lazily initialised should not end up in the graphs. This
-        // only writes to the gradients and loss, which each step overwrites.
-        backwards
-            .execute(compute_stream.clone(), &current.tensors)
-            .and_then(SyncOnValue::value)
-            .map_err(TrainingError::GradientCalculationError)?;
-
-        for slot in [&mut current, &mut next] {
-            let graph = Graph::capture(&compute_stream, || backwards.execute(compute_stream.clone(), &slot.tensors));
-            slot.graph = Some(graph.map_err(TrainingError::GradientCalculationError)?);
-        }
-    }
+    let mut current = runner.slot(batch).map_err(TrainingError::GradientCalculationError)?;
+    let mut next = runner.slot(next_batch).map_err(TrainingError::GradientCalculationError)?;
 
     let lr = schedule.lr_schedule;
     let mut batch_queued = true;
@@ -316,7 +233,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
 
         running_loss += error;
 
-        let grad_norm = norms.as_ref().zip(sq_norms).map(|((names, _), sq_norms)| {
+        let grad_norm = runner.norms().zip(sq_norms).map(|((names, _), sq_norms)| {
             let norms = sq_norms.iter().map(|sq| sq.sqrt() / steps.batch_size as f32);
             names.iter().cloned().zip(norms).collect()
         });
@@ -361,32 +278,18 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         }
 
         let learning_rate = lr(step);
-        let lr_copy = tlr.write_async(&compute_stream, learning_rate).map_err(TrainingError::Unexpected)?;
-
-        let mut backward = match &current.graph {
-            Some(graph) => graph.launch(),
-            None => backwards.execute(compute_stream.clone(), &current.tensors),
-        }
-        .map_err(TrainingError::GradientCalculationError)?;
-
-        let mut update = optimiser
-            .update(&compute_stream, tgf.clone(), tlr.buffer().clone(), &gradients)
-            .map_err(TrainingError::OptimiserUpdateError)?;
-        update.push(lr_copy).map_err(TrainingError::Unexpected)?;
+        let sync = runner.queue(optimiser, &current, learning_rate)?;
 
         let read_back = |buf: &Arc<Buffer<G>>| -> Result<_, G::Error> {
-            let mut sync = buf.to_pinned_async(&compute_stream, pool.take(buf.dtype(), buf.size())?)?;
+            let mut sync = buf.to_pinned_async(compute_stream, pool.take(buf.dtype(), buf.size())?)?;
             sync.checkpoint()?;
             Ok(sync)
         };
 
-        let loss = read_back(&loss).map_err(TrainingError::Unexpected)?;
-        let sq_norms = norms.as_ref().map(|(_, buf)| read_back(buf)).transpose().map_err(TrainingError::Unexpected)?;
+        let loss = read_back(runner.loss()).map_err(TrainingError::Unexpected)?;
+        let sq_norms = runner.norms().map(|(_, buf)| read_back(buf)).transpose().map_err(TrainingError::Unexpected)?;
 
-        backward.checkpoint().map_err(TrainingError::Unexpected)?;
-        update.checkpoint().map_err(TrainingError::Unexpected)?;
-
-        let queued = QueuedStep { step, learning_rate, backward, update, loss, sq_norms };
+        let queued = QueuedStep { step, learning_rate, sync, loss, sq_norms };
 
         // The device now has this step to be getting on with, so there is time to finish off the
         // previous one (which releases `next`) and prepare the next
@@ -395,7 +298,7 @@ pub fn train_with_observer<G: Gpu, O: OptimiserState<G>>(
         let next_batch_host = receiver.recv().ok();
         let batch_copy = next_batch_host
             .as_ref()
-            .map(|batch| batch.copy_to_device_async(&copy_stream, &next.batch))
+            .map(|batch| batch.copy_to_device_async(&copy_stream, next.batch()))
             .transpose()
             .map_err(TrainingError::Unexpected)?;
 

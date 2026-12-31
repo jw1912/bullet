@@ -60,3 +60,13 @@ path = "../../examples/progression/4_multi_layer.rs"
 [[example]]
 name = "advanced"
 path = "../../examples/advanced/main.rs"
+
+[[bench]]
+name = "simple"
+path = "../../benches/simple.rs"
+harness = false
+
+[[bench]]
+name = "advanced"
+path = "../../benches/advanced.rs"
+harness = false
