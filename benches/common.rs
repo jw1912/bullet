@@ -13,19 +13,14 @@ use std::{
     time::Instant,
 };
 
-use bullet_compiler::{
-    model::Layout,
-    tensor::{DType, TValue},
-};
+use bullet_compiler::tensor::{DType, TValue};
 use bullet_gpu::{
-    buffer::{Buffer, DeviceScalar},
-    function::Function,
-    graph::Graph,
+    buffer::Buffer,
     runtime::{Device, Gpu, mock::MockGpu},
 };
 use bullet_trainer::{
     optimiser::{Optimiser, OptimiserState},
-    run::{DataLoader, HostPool, Step},
+    run::{DataLoader, HostPool, Step, StepRunner},
 };
 
 /// Inputs of a single batch, by name
@@ -78,7 +73,7 @@ pub fn first_batch(loader: impl DataLoader, batch_size: usize) -> HostBatch {
 
 /// Benchmark the gradient calculation and optimiser update on `batch`, queued in the same way
 /// as in `bullet_trainer::run::train`. Set `BULLET_CUDA_GRAPH=0` to disable CUDA graphs.
-pub fn bench_training_step<G: Gpu, O: OptimiserState<G>>(
+pub fn bench_training_step<G: Gpu + std::fmt::Debug, O: OptimiserState<G>>(
     name: &str,
     optimiser: &mut Optimiser<G, O>,
     batch: &HostBatch,
@@ -87,82 +82,32 @@ pub fn bench_training_step<G: Gpu, O: OptimiserState<G>>(
     let device = optimiser.device();
     let batch_size = settings.batch_size;
 
-    let defn = optimiser.definition();
-    let (func, gmap, _) = defn.lower_backward(&Default::default(), batch_size, false, false).unwrap();
-    let map = func.map();
-    let mut backwards = Function::new(device.clone(), func.ir().clone()).unwrap();
-    backwards.prealloc().unwrap();
+    let runner = StepRunner::new(optimiser, batch_size, false).unwrap();
 
-    let mut tensors = BTreeMap::new();
-    let mut gradients = BTreeMap::new();
+    let batch = batch.iter().map(|(name, value)| (name.clone(), Buffer::from_host(&device, value).unwrap())).collect();
+    let slot = runner.slot(batch).unwrap();
 
-    for (mid, (name, _)) in defn.ir().weights() {
-        let ty = defn.ir().node(*mid).ty();
-        let Layout::Dense(dtype) = ty.layout() else { unreachable!() };
-        let grad = Buffer::zeroed(&device, dtype, ty.shape().size()).unwrap();
-
-        tensors.insert(map[mid], optimiser.weights()[name].clone());
-        tensors.insert(gmap[mid], grad.clone());
-        gradients.insert(name.clone(), grad);
-    }
-
-    for (mid, name) in defn.ir().inputs() {
-        let value = batch.get(name).unwrap_or_else(|| panic!("Batch is missing input [{name}]!"));
-        tensors.insert(map[mid], Buffer::from_host(&device, value).unwrap());
-    }
-
-    let loss = Buffer::from_host(&device, &TValue::F32(vec![0.0])).unwrap();
-    tensors.insert(map[&defn.loss().unwrap()], loss.clone());
-
-    let gradient_factor = Buffer::from_host(&device, &TValue::F32(vec![1.0 / batch_size as f32])).unwrap();
-    let mut learning_rate = DeviceScalar::<G, f32>::zeroed(&device).unwrap();
-
-    let stream = device.new_stream().unwrap();
-
-    let use_graphs = device.props().supports_graphs() && std::env::var("BULLET_CUDA_GRAPH").map_or(true, |x| x != "0");
-
-    let graph = use_graphs.then(|| {
-        // Anything lazily initialised should not end up in the graph
-        backwards.execute(stream.clone(), &tensors).unwrap().value().unwrap();
-        Graph::capture(&stream, || backwards.execute(stream.clone(), &tensors)).unwrap()
-    });
-
-    let mut run_steps = |optimiser: &mut Optimiser<G, O>, steps: usize| {
+    let run_steps = |optimiser: &mut Optimiser<G, O>, steps: usize| {
         // As in training, the next step is queued before waiting on the previous one
         let mut previous = None;
 
         for _ in 0..steps {
-            let lr_copy = learning_rate.write_async(&stream, settings.learning_rate).unwrap();
+            let queued = runner.queue(optimiser, &slot, settings.learning_rate).unwrap();
 
-            let mut backward = match &graph {
-                Some(graph) => graph.launch(),
-                None => backwards.execute(stream.clone(), &tensors),
-            }
-            .unwrap();
-
-            let mut update =
-                optimiser.update(&stream, gradient_factor.clone(), learning_rate.buffer().clone(), &gradients).unwrap();
-            update.push(lr_copy).unwrap();
-
-            backward.checkpoint().unwrap();
-            update.checkpoint().unwrap();
-
-            if let Some((backward, update)) = previous.replace((backward, update)) {
-                backward.value().unwrap();
-                update.sync().unwrap();
+            if let Some(step) = previous.replace(queued) {
+                step.finish().unwrap();
             }
         }
 
-        if let Some((backward, update)) = previous {
-            backward.value().unwrap();
-            update.sync().unwrap();
+        if let Some(step) = previous {
+            step.finish().unwrap();
         }
     };
 
     println!("Benchmark    : {name}");
     println!("Device       : {}", device.props().name());
     println!("Batch Size   : {batch_size}");
-    println!("CUDA Graphs  : {}", graph.is_some());
+    println!("CUDA Graphs  : {}", runner.uses_graphs());
 
     run_steps(optimiser, settings.warmup_steps);
 
@@ -179,7 +124,7 @@ pub fn bench_training_step<G: Gpu, O: OptimiserState<G>>(
     let median = times[times.len() / 2];
     let pos_per_sec = batch_size as f64 / (median / 1000.0);
 
-    let TValue::F32(loss) = loss.to_host().unwrap() else { unreachable!() };
+    let TValue::F32(loss) = runner.loss().to_host().unwrap() else { unreachable!() };
     let loss = loss[0] / batch_size as f32;
     assert!(loss.is_finite(), "Loss is not finite!");
 
