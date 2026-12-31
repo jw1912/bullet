@@ -15,7 +15,7 @@ use crate::{
     kernel::KernelSrc,
     pointwise::{
         operations::{MemIO, PType, PointwiseOp},
-        sparse::SparseMatmulBwdSorted,
+        sparse::{self, SparseMatmulBwdSorted, StagedBwd},
         write::{code_str, half_conversions, tystr},
     },
     runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect, Dim3},
@@ -37,8 +37,11 @@ pub struct PointwiseIR {
     read_from: BTreeSet<NodeId>,
     written_to: BTreeSet<NodeId>,
     needs_zero: BTreeSet<NodeId>,
-    /// The kernel is laid out around this if present, alongside its `[weights, pairs, counts]`
-    sorted_bwd: Option<(SparseMatmulBwdSorted, [NodeId; 3])>,
+    /// The kernel is laid out around these if present (which are all laid out the same),
+    /// alongside their `[weights, pairs, counts]` and the slot each of their terms is staged in
+    sorted_bwds: Vec<(SparseMatmulBwdSorted, [NodeId; 3], Vec<usize>)>,
+    /// Number of gradients staged for `sorted_bwds`
+    staged: usize,
     /// Destinations of each `SumRows`
     row_sums: Vec<NodeId>,
 }
@@ -59,7 +62,8 @@ impl PointwiseIR {
             read_from: BTreeSet::new(),
             written_to: BTreeSet::new(),
             needs_zero: BTreeSet::new(),
-            sorted_bwd: None,
+            sorted_bwds: Vec::new(),
+            staged: 0,
             row_sums: Vec::new(),
         })
     }
@@ -341,26 +345,34 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid, gradients], op).map(|_| ())
     }
 
-    /// `sorted` are the outputs of `SortSparseIndices`
+    /// Stage `gradient` for use by sparse backwards, returning the slot it is staged in
+    pub fn stage(&mut self, gradient: NodeId) -> Result<usize, IRError> {
+        let slot = self.staged;
+        self.ir.add_op([gradient], PointwiseOp::Stage(slot))?;
+        self.staged += 1;
+        Ok(slot)
+    }
+
+    /// `sorted` are the outputs of `SortSparseIndices`, and `slots` where the gradient of each term is staged
     pub fn sparse_matmul_bwd_sorted(
         &mut self,
         weights: NodeId,
         sorted: [NodeId; 2],
-        gradients: &[NodeId],
+        slots: Vec<usize>,
         bwd: SparseMatmulBwdSorted,
     ) -> Result<(), IRError> {
-        if self.sorted_bwd.is_some() {
-            return Err("Kernels can only be laid out around one sparse backward!".into());
+        if self.sorted_bwds.first().is_some_and(|(first, ..)| !first.same_layout(&bwd)) {
+            return Err("Sparse backwards in one kernel must be laid out the same!".into());
         }
 
-        for (i, &gradient) in gradients.iter().enumerate() {
-            self.ir.add_op([gradient], PointwiseOp::Stage(i))?;
+        if slots.len() != bwd.terms.len() || slots.iter().any(|&slot| slot >= self.staged) {
+            return Err("Invalid staged gradients!".into());
         }
 
         self.needs_zero.insert(weights);
         self.written_to.insert(weights);
         self.read_from.extend(sorted);
-        self.sorted_bwd = Some((bwd, [weights, sorted[0], sorted[1]]));
+        self.sorted_bwds.push((bwd, [weights, sorted[0], sorted[1]], slots));
         Ok(())
     }
 
@@ -453,7 +465,7 @@ impl PointwiseIR {
 
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
                 let mut src = match op.data() {
-                    PointwiseOp::ThreadId if self.sorted_bwd.is_some() => "const int OUT1 = tid;".to_string(),
+                    PointwiseOp::ThreadId if !self.sorted_bwds.is_empty() => "const int OUT1 = tid;".to_string(),
                     &data => code_str(data, self.size, props).unwrap(),
                 };
 
@@ -471,9 +483,10 @@ impl PointwiseIR {
             }
         }
 
-        if let Some((bwd, bufs)) = &self.sorted_bwd {
+        if !self.sorted_bwds.is_empty() {
             let sums = self.row_sums.iter().map(|&buf| name(buf)).collect::<Vec<_>>();
-            code = bwd.wrap_body(&code, bufs.map(name), &sums);
+            let bwds = self.sorted_bwds.iter().map(|(bwd, bufs, slots)| StagedBwd { bwd, bufs: bufs.map(name), slots });
+            code = sparse::wrap_body(bwds.collect(), self.staged, &code, &sums);
         }
 
         let mut src = String::new();
@@ -610,8 +623,8 @@ impl PointwiseIR {
         }
 
         let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
-        let (gdim, bdim) = match &self.sorted_bwd {
-            Some((bwd, _)) => bwd.dims(),
+        let (gdim, bdim) = match self.sorted_bwds.first() {
+            Some((bwd, ..)) => bwd.dims(),
             None => {
                 let blocks = self.size.get().div_ceil(256);
                 (Dim3 { x: blocks.try_into().unwrap(), y: 1, z: 1 }, 256)

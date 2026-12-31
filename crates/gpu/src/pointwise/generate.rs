@@ -13,7 +13,7 @@ use crate::runtime::{CUDA_WARP_SIZE, DeviceProps};
 
 use super::{
     PointwiseBuf, PointwiseBuilder, PointwiseIR,
-    sparse::{MAX_ROW_SUMS, SparseMatmulBwdSorted},
+    sparse::{MAX_ROW_SUMS, MAX_STAGED, SparseMatmulBwdSorted},
 };
 
 /// Whether a reduction can be done by summing over each warp, and accumulating the
@@ -31,7 +31,9 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
     let mut size = None;
     let mut p2size = 2;
-    let mut sorted_bwd = None;
+    // the first sorted sparse backward, which any others must be laid out the same as
+    let mut sorted_bwd: Option<&SparseMatmulBwdSorted> = None;
+    let mut staged = BTreeSet::new();
 
     let ops = ir.ordered_operations()?;
     for op in &ops {
@@ -83,17 +85,23 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
 
             (bwd.batch() * bwd.rows(), Size::from(1))
         } else if let Some(bwd) = data.downcast::<SparseMatmulBwdSorted>() {
-            let sorted = &op.inputs()[bwd.terms.len()..];
+            let (gradients, sorted) = op.inputs().split_at(bwd.terms.len());
 
-            // the whole kernel is laid out around it, so there can only be one
-            if sorted_bwd.is_some()
+            // the whole kernel is laid out around them, so they must agree on that
+            if sorted_bwd.is_some_and(|first| !first.same_layout(bwd))
                 || !ir.is_output(op.outputs()[0])
                 || !(ir.is_input(sorted[0])? && ir.is_input(sorted[1])?)
             {
                 return Ok(None);
             }
 
-            sorted_bwd = Some(bwd);
+            // gradients shared between them are only staged once
+            staged.extend(gradients.iter().copied());
+            if staged.len() > MAX_STAGED {
+                return Ok(None);
+            }
+
+            sorted_bwd.get_or_insert(bwd);
             (bwd.sort.batch * bwd.rows, Size::from(1))
         } else if let Some(pad) = data.downcast::<PadAcrossDimension>() {
             if !ir.is_input(op.inputs()[0])? {
@@ -190,6 +198,7 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
     let mut mapping = BTreeMap::new();
     let mut handled_writes = BTreeSet::new();
     let mut row_sums = 0;
+    let mut stage_slots = BTreeMap::new();
 
     for op in &ops {
         let data = op.data();
@@ -258,13 +267,22 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             let (gradients, sorted) = op.inputs().split_at(bwd.terms.len());
             let sorted = [sorted[0], sorted[1]].map(|input| *inp_buf_map.get(&input).unwrap());
 
-            let mut values = Vec::new();
+            let mut slots = Vec::new();
             for &gradient in gradients {
-                let Some(value) = get_val(gradient, &mapping)? else { return Ok(None) };
-                values.push(value);
+                let slot = match stage_slots.get(&gradient) {
+                    Some(&slot) => slot,
+                    None => {
+                        let Some(value) = get_val(gradient, &mapping)? else { return Ok(None) };
+                        let slot = value.stage();
+                        stage_slots.insert(gradient, slot);
+                        slot
+                    }
+                };
+
+                slots.push(slot);
             }
 
-            out_buf_map.get(&out).unwrap().sparse_matmul_bwd_sorted(sorted, &values, bwd.clone());
+            out_buf_map.get(&out).unwrap().sparse_matmul_bwd_sorted(sorted, slots, bwd.clone());
             handled_writes.insert(out);
         } else if let Some(pad) = data.downcast::<PadAcrossDimension>() {
             assert_eq!(p2size, 0);

@@ -190,16 +190,10 @@ impl<'a> PointwiseBuf<'a> {
         self.builder.ir().sparse_matmul_bwd(self.node, indices.node, gradients.node, matmul).unwrap();
     }
 
-    /// Same as [`PointwiseBuf::sparse_matmul_bwd`] but for every term at once,
-    /// taking the outputs of `SortSparseIndices`
-    pub(super) fn sparse_matmul_bwd_sorted(
-        self,
-        sorted: [Self; 2],
-        gradients: &[PointwiseNode<'a>],
-        bwd: SparseMatmulBwdSorted,
-    ) {
-        let gradients = gradients.iter().map(|x| x.node).collect::<Vec<_>>();
-        self.builder.ir().sparse_matmul_bwd_sorted(self.node, sorted.map(|x| x.node), &gradients, bwd).unwrap();
+    /// Same as [`PointwiseBuf::sparse_matmul_bwd`] but for every term at once, taking the outputs
+    /// of `SortSparseIndices` and the slot each term's gradient is staged in (see [`PointwiseNode::stage`])
+    pub(super) fn sparse_matmul_bwd_sorted(self, sorted: [Self; 2], slots: Vec<usize>, bwd: SparseMatmulBwdSorted) {
+        self.builder.ir().sparse_matmul_bwd_sorted(self.node, sorted.map(|x| x.node), slots, bwd).unwrap();
     }
 }
 
@@ -213,6 +207,11 @@ pub struct PointwiseNode<'a> {
 impl<'a> PointwiseNode<'a> {
     pub fn node(&self) -> NodeId {
         self.node
+    }
+
+    /// Stage this gradient for sparse backwards, returning the slot it is staged in
+    pub(super) fn stage(self) -> usize {
+        self.builder.ir().stage(self.node).unwrap()
     }
 
     pub fn ty(&self) -> PType {
