@@ -6,6 +6,8 @@
 //! - [`SortSparseIndices`] sorts the active features of each chunk of [`POSITIONS`] positions;
 //! - [`SparseMatmulBwdSorted`] uses that to sum the gradients for each feature in a chunk
 //!   in registers, so only needs one global atomic per (chunk, distinct feature, row).
+//!
+//! Sorted backwards laid out the same can share a kernel, staging their gradients only once.
 
 use std::collections::BTreeSet;
 
@@ -28,8 +30,8 @@ const ROWS: usize = 32;
 const THREADS: usize = 512;
 /// Counters used to sort, features with the same low bits share one
 const BINS: usize = 8192;
-/// Gradients take 8KB of shared memory per term, and sums over rows 2KB each, of the 48KB allowed
-const MAX_TERMS: usize = 5;
+/// Staged gradients take 8KB of shared memory each, and sums over rows 2KB each, of the 48KB allowed
+pub const MAX_STAGED: usize = 5;
 pub const MAX_ROW_SUMS: usize = 4;
 
 /// Takes `lists` lists of sparse indices, and for each chunk returns
@@ -199,39 +201,26 @@ impl SparseMatmulBwdSorted {
         (Dim3 { x, y, z: 1 }, THREADS as u32)
     }
 
-    /// Given code that stages the gradients for a single (position, row), generate the body of the
-    /// whole kernel. `sums` are the names of the buffers that each `SumRows` accumulates into.
-    pub fn wrap_body(&self, body: &str, [weights, pairs, counts]: [String; 3], sums: &[String]) -> String {
+    /// Whether kernels laid out around `self` and `other` are the same, so that both can share one
+    pub fn same_layout(&self, other: &Self) -> bool {
+        self.sort.batch == other.sort.batch && self.rows == other.rows
+    }
+
+    /// Sum the staged gradients of each term into the weights, where `slots` is where each term is staged
+    fn accumulate(&self, [weights, pairs, counts]: [String; 3], slots: &[usize]) -> String {
         let lists = self.sort.lists;
         let pair_bits = self.sort.pair_bits();
         let offsets = self.terms.iter().map(|term| term.1).collect::<BTreeSet<_>>();
 
-        let init_sums = (0..sums.len()).map(|i| format!("float sum{i} = 0.0f;\n")).collect::<String>();
-        let share_sums = (0..sums.len())
-            .map(|i| format!("__shared__ float sums{i}[{THREADS}];\nsums{i}[threadIdx.x] = sum{i};\n"))
-            .collect::<String>();
-        let write_sums = sums
-            .iter()
-            .enumerate()
-            .map(|(i, buf)| {
-                format!(
-                    "\
-if (warp == 0) {{
-    for (int i = lane + 32; i < {THREADS}; i += 32) sum{i} += sums{i}[i];
-    atomicAdd({buf} + row, sum{i});
-}}
-"
-                )
-            })
-            .collect::<String>();
-
-        let init = offsets.iter().map(|x| format!("float acc{x} = 0.0f;\n")).collect::<String>();
+        let init = offsets.iter().map(|x| format!("    float acc{x} = 0.0f;\n")).collect::<String>();
         let accumulate = self
             .terms
             .iter()
-            .enumerate()
-            .map(|(i, (list, offset))| {
-                format!("        if (slot % {lists} == {list}) acc{offset} += stage[{i}][slot / {lists}][lane];\n")
+            .zip(slots)
+            .map(|((list, offset), slot)| {
+                format!(
+                    "            if (slot % {lists} == {list}) acc{offset} += stage[{slot}][slot / {lists}][lane];\n"
+                )
             })
             .collect::<String>();
         let flush = offsets
@@ -247,7 +236,74 @@ if (warp == 0) {{
 
         format!(
             "\
-__shared__ float stage[{terms}][{POSITIONS}][{ROWS}];
+// each warp sums a slice of the sorted pairs, with each lane handling a row
+{{
+    const int* chunk = {pairs} + blockIdx.x * {chunk_pairs};
+    const int count = {counts}[blockIdx.x];
+    const int end = count * (warp + 1) / {warps};
+    int feature = -1;
+{init}\
+    for (int start = count * warp / {warps}; start < end; start += 32) {{
+        const int loaded = start + lane < end ? chunk[start + lane] : 0;
+        for (int i = 0; i < 32 && start + i < end; i++) {{
+            const int pair = __shfl_sync(0xffffffff, loaded, i);
+            if (pair >> {pair_bits} != feature) {{
+                {flush}
+                feature = pair >> {pair_bits};
+            }}
+            const int slot = pair & {mask};
+{accumulate}\
+        }}
+    }}
+    {flush}
+}}
+",
+            warps = THREADS / 32,
+            chunk_pairs = self.sort.chunk_pairs(),
+            mask = (1 << pair_bits) - 1,
+        )
+    }
+}
+
+/// A [`SparseMatmulBwdSorted`] in a kernel, with the names of its `[weights, pairs, counts]`
+/// buffers and the slot each of its terms is staged in
+pub struct StagedBwd<'a> {
+    pub bwd: &'a SparseMatmulBwdSorted,
+    pub bufs: [String; 3],
+    pub slots: &'a [usize],
+}
+
+/// Given code that stages `staged` gradients for a single (position, row), generate the body of the
+/// whole kernel, which runs each of `bwds` (all laid out the same) on them in turn. `sums` are the
+/// names of the buffers that each `SumRows` accumulates into.
+pub fn wrap_body(bwds: Vec<StagedBwd>, staged: usize, body: &str, sums: &[String]) -> String {
+    let rows = bwds[0].bwd.rows.get();
+    assert!(bwds.iter().all(|x| x.bwd.same_layout(bwds[0].bwd)), "Sparse backwards are not laid out the same!");
+
+    let init_sums = (0..sums.len()).map(|i| format!("float sum{i} = 0.0f;\n")).collect::<String>();
+    let share_sums = (0..sums.len())
+        .map(|i| format!("__shared__ float sums{i}[{THREADS}];\nsums{i}[threadIdx.x] = sum{i};\n"))
+        .collect::<String>();
+    let write_sums = sums
+        .iter()
+        .enumerate()
+        .map(|(i, buf)| {
+            format!(
+                "\
+if (warp == 0) {{
+    for (int i = lane + 32; i < {THREADS}; i += 32) sum{i} += sums{i}[i];
+    atomicAdd({buf} + row, sum{i});
+}}
+"
+            )
+        })
+        .collect::<String>();
+
+    let accumulate = bwds.into_iter().map(|x| x.bwd.accumulate(x.bufs, x.slots)).collect::<String>();
+
+    format!(
+        "\
+__shared__ float stage[{staged}][{POSITIONS}][{ROWS}];
 const int lane = threadIdx.x % 32;
 const int warp = threadIdx.x / 32;
 const int row = blockIdx.y * {ROWS} + lane;
@@ -259,32 +315,9 @@ const int tid = (blockIdx.x * {POSITIONS} + pos) * {rows} + row;
 {share_sums}\
 __syncthreads();
 {write_sums}\
-// each warp sums a slice of the sorted pairs, with each lane handling a row
-const int* chunk = {pairs} + blockIdx.x * {chunk_pairs};
-const int count = {counts}[blockIdx.x];
-const int end = count * (warp + 1) / {warps};
-int feature = -1;
-{init}\
-for (int start = count * warp / {warps}; start < end; start += 32) {{
-    const int loaded = start + lane < end ? chunk[start + lane] : 0;
-    for (int i = 0; i < 32 && start + i < end; i++) {{
-        const int pair = __shfl_sync(0xffffffff, loaded, i);
-        if (pair >> {pair_bits} != feature) {{
-            {flush}
-            feature = pair >> {pair_bits};
-        }}
-        const int slot = pair & {mask};
-{accumulate}    }}
-}}
-{flush}
-",
-            terms = self.terms.len(),
-            warps = THREADS / 32,
-            rows = self.rows.get(),
-            chunk_pairs = self.sort.chunk_pairs(),
-            mask = (1 << pair_bits) - 1,
-        )
-    }
+{accumulate}",
+        warps = THREADS / 32,
+    )
 }
 
 impl OpType for SparseMatmulBwdSorted {
@@ -363,7 +396,7 @@ impl IRTransform for SplitSparseMatmulBwd {
             let sorted = SparseMatmulBwdSorted { sort, rows: first.rows(), stride: first.stride(), terms };
 
             if first.dtype() == DType::F32
-                && bwds.len() <= MAX_TERMS
+                && bwds.len() <= MAX_STAGED
                 && bwds.iter().all(|bwd| bwd.0.nnz() == first.nnz())
                 && first.batch().get().is_multiple_of(POSITIONS)
                 && first.rows().get().is_multiple_of(ROWS)
@@ -441,32 +474,89 @@ mod tests {
         let mut ir = b.build([w, bias]);
         ir.optimise().unwrap();
 
-        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let mut floats = || TValue::F32((0..batch * rows).map(|_| (next() % 2001) as f32 / 1000.0 - 1.0).collect());
-        let (va, vb, vx) = (floats(), floats(), floats());
-        let mut indices = || {
-            TValue::I32(
-                (0..batch * nnz)
-                    .map(|_| match next() % 10 {
-                        0 => -1,
-                        1 => cols as i32,
-                        // features 8192 apart share a bin of the prep sort
-                        2 | 3 if cols > BINS => ((next() % 4) as usize * BINS + (next() % 3) as usize) as i32,
-                        v => (v as i32 * 7 + (next() % cols as u64) as i32) % cols as i32,
-                    })
-                    .collect(),
-            )
-        };
-        let (v1, v2) = (indices(), indices());
+        let mut rng = Rng::default();
+        let (va, vb, vx) = (rng.floats(batch * rows), rng.floats(batch * rows), rng.floats(batch * rows));
+        let (v1, v2) = (rng.indices(batch, nnz, cols), rng.indices(batch, nnz, cols));
 
         let inputs = [(ga.node(), va), (gb.node(), vb), (x.node(), vx), (i1.node(), v1), (i2.node(), v2)];
         (ir, inputs.into())
+    }
+
+    /// Two weights with a different number of features and active features, each with two index
+    /// lists and two offsets (like the stm and ntm inputs of a feature transformer), whose sparse
+    /// backwards share the same two gradients, plus a bias reduction.
+    fn two_weights(rows: usize, [cols1, cols2]: [usize; 2]) -> (TensorIR, BTreeMap<NodeId, TValue>) {
+        let (batch, [nnz1, nnz2]) = (192, [6, 3]);
+        let stride = 2 * rows;
+        let bwd =
+            |cols, nnz, offset| SparseMatmul::new(DType::F32, batch, rows, cols, stride, offset, nnz).unwrap().invert();
+
+        let b = IRBuilder::default();
+        let ga = b.add_input(batch * rows, DType::F32);
+        let gb = b.add_input(batch * rows, DType::F32);
+        let x = b.add_input(batch * rows, DType::F32);
+        let lists = [nnz1, nnz1, nnz2, nnz2].map(|nnz| b.add_input(batch * nnz, DType::I32));
+
+        let g1 = (ga * x).unwrap();
+        let g2 = (gb * x).unwrap();
+        let weights = [(cols1, nnz1, &lists[..2]), (cols2, nnz2, &lists[2..])].map(|(cols, nnz, lists)| {
+            let terms = [(g1, lists[0], 0), (g2, lists[1], 0), (g2, lists[0], rows), (g1, lists[1], rows)];
+            let mut terms = terms.map(|(g, i, offset)| b.add_op([g, i], bwd(cols, nnz, offset)).unwrap()[0]);
+            terms.iter_mut().reduce(|acc, x| {
+                *acc = (*acc + *x).unwrap();
+                acc
+            });
+            terms[0]
+        });
+        let bias = (g1 + g2).unwrap().reduce_sum([batch, rows], 0).unwrap();
+
+        let mut ir = b.build([weights[0], weights[1], bias]);
+        ir.optimise().unwrap();
+
+        let mut rng = Rng::default();
+        let mut inputs = BTreeMap::from([ga, gb, x].map(|input| (input.node(), rng.floats(batch * rows))));
+        for (list, (nnz, cols)) in lists.iter().zip([(nnz1, cols1), (nnz1, cols1), (nnz2, cols2), (nnz2, cols2)]) {
+            inputs.insert(list.node(), rng.indices(batch, nnz, cols));
+        }
+
+        (ir, inputs)
+    }
+
+    /// Deterministic random test inputs
+    struct Rng(u64);
+
+    impl Default for Rng {
+        fn default() -> Self {
+            Self(0x9E37_79B9_7F4A_7C15)
+        }
+    }
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn floats(&mut self, size: usize) -> TValue {
+            TValue::F32((0..size).map(|_| (self.next() % 2001) as f32 / 1000.0 - 1.0).collect())
+        }
+
+        /// Indices that sometimes end early (padding and out of range values)
+        fn indices(&mut self, batch: usize, nnz: usize, cols: usize) -> TValue {
+            TValue::I32(
+                (0..batch * nnz)
+                    .map(|_| match self.next() % 10 {
+                        0 => -1,
+                        1 => cols as i32,
+                        // features 8192 apart share a bin of the prep sort
+                        2 | 3 if cols > BINS => ((self.next() % 4) as usize * BINS + (self.next() % 3) as usize) as i32,
+                        v => (v as i32 * 7 + (self.next() % cols as u64) as i32) % cols as i32,
+                    })
+                    .collect(),
+            )
+        }
     }
 
     fn assert_close(expected: &BTreeMap<NodeId, TValue>, actual: impl Fn(NodeId) -> TValue) {
@@ -529,7 +619,7 @@ mod tests {
     }
 
     /// Different weights with the same features only need them sorted once,
-    /// and don't get fused as each kernel is laid out around a single backward
+    /// and their backwards share a kernel as they are laid out the same
     #[test]
     fn sort_is_shared() {
         let matmul = |cols| SparseMatmul::new(DType::F32, 128, 64, cols, 64, 0, 6).unwrap().invert();
@@ -545,8 +635,56 @@ mod tests {
             let mut ir = b.build(outs);
             fuse(&mut ir);
             assert_eq!(count::<SortSparseIndices>(&ir), sorts);
-            assert_eq!(count::<FusedPointwise>(&ir), 2);
+            assert_eq!(count::<FusedPointwise>(&ir), 1);
         }
+    }
+
+    /// Backwards of different weights share a kernel, which stages their shared gradients once
+    #[test]
+    fn fuses_different_weights() {
+        let (mut ir, _) = two_weights(64, [40, 100]);
+        fuse(&mut ir);
+        assert_eq!(count::<SortSparseIndices>(&ir), 2);
+        assert_eq!(count::<SparseMatmulBwdSorted>(&ir), 0);
+        assert_eq!(count::<FusedPointwise>(&ir), 1);
+
+        ir.transform(CodegenPointwise(cuda())).unwrap();
+        let ops = ir.operations();
+        let main = ops.iter().find_map(|op| op.data().downcast::<KernelSrc>()).unwrap();
+        assert!(main.source.contains("__shared__ float stage[2][64][32];"), "gradients staged more than once");
+        assert!(main.source.contains("sum0 += n"), "bias not summed before the atomic");
+    }
+
+    /// Only backwards laid out the same, whose gradients fit in shared memory together, share a kernel
+    #[test]
+    fn fuses_only_with_same_layout() {
+        let kernels = |rows: [usize; 2], gradients: [usize; 2], shared: bool| {
+            let b = IRBuilder::default();
+            let i = b.add_input(128 * 6, DType::I32);
+            let common = (0..gradients[0]).map(|_| b.add_input(128 * rows[0], DType::F32)).collect::<Vec<_>>();
+
+            let outs = [0, 1].map(|w| {
+                let bwd = SparseMatmul::new(DType::F32, 128, rows[w], 40 + w, rows[w], 0, 6).unwrap().invert();
+                let mut multi = SparseMatmulBwdMulti::new(bwd);
+                (1..gradients[w]).for_each(|_| multi.push(bwd).unwrap());
+
+                let inputs = (0..gradients[w]).flat_map(|j| {
+                    let g = if shared { common[j] } else { b.add_input(128 * rows[w], DType::F32) };
+                    [g, i]
+                });
+                b.add_op(inputs.collect::<Vec<_>>(), multi).unwrap()[0]
+            });
+
+            let mut ir = b.build(outs);
+            fuse(&mut ir);
+            assert_eq!(count::<SparseMatmulBwdSorted>(&ir), 0);
+            count::<FusedPointwise>(&ir)
+        };
+
+        assert_eq!(kernels([64, 64], [2, 3], false), 1);
+        assert_eq!(kernels([64, 32], [1, 1], false), 2, "different rows");
+        assert_eq!(kernels([64, 64], [3, 3], false), 2, "gradients do not fit in shared memory");
+        assert_eq!(kernels([64, 64], [3, 3], true), 1, "shared gradients only staged once");
     }
 
     #[test]
@@ -588,10 +726,11 @@ mod tests {
             runtime::{Device, cuda::Cuda},
         };
 
-        // respectively: small, more rows than fit in a single block,
-        // and more features than the sort has counters with weights larger than the L2 of most GPUs
-        for (rows, cols) in [(64, 40), (512, 40), (64, 100_000)] {
-            let (ir, inputs) = example(rows, cols);
+        // respectively: small, more rows than fit in a single block, more features than the sort has
+        // counters with weights larger than the L2 of most GPUs, and backwards of two weights in one kernel
+        let examples = [example(64, 40), example(512, 40), example(64, 100_000), two_weights(64, [40, 20_000])];
+
+        for (ir, inputs) in examples {
             let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
 
             let device = Device::<Cuda>::new(0).unwrap();
