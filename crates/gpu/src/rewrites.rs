@@ -37,7 +37,6 @@ impl IRTransform for MatmulToFusable {
         ir.transform(RewritePass(SelectPadReduceToGather))?;
         ir.transform(RewritePass(MatmulToBroadcastReduce))?;
         ir.transform(RewritePass(MatmulToNarrow))?;
-        ir.transform(RewritePass(MatmulToNarrowBwd))?;
         ir.transform(EliminateUnusedOperations)
     }
 }
@@ -50,19 +49,66 @@ pub const MAX_NARROW_OUTPUTS: usize = 32;
 /// scatters the reads and writes of each batch element
 pub const MIN_ORDERED_WEIGHT_BYTES: usize = 64 * 1024;
 
-/// A few outputs for each batch element, each the dot product of a row of the (row-major)
-/// weights with that batch element's inputs, i.e. `out[b][n] = sum_i weights[r + n][i] * x[b][i]`.
-/// With buckets the third input is the bucket of each batch element and `r = outputs * bucket`,
-/// otherwise `r = 0`.
+/// The shape shared by [`NarrowMatmul`] and [`NarrowMatmulBwd`]: the weights are `outputs` rows (for
+/// each bucket, if any) of `k` elements, and batch element `b` uses rows `r..r + outputs`, where
+/// `r = outputs * bucket[b]` with buckets, otherwise `r = 0`.
 ///
-/// It is computed as the inputs are, so that they need not be read back from memory.
+/// The inputs are the (row-major) weights, the inputs (or gradients of the outputs) of all batch
+/// elements, then the bucket of each batch element if bucketed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NarrowMatmul {
+pub struct Narrow {
     pub batch: Size,
     /// Inputs for each batch element
     pub k: Size,
     pub outputs: usize,
     pub buckets: Option<usize>,
+}
+
+impl Narrow {
+    fn opname(&self, name: &str, extra: &str) -> String {
+        let Self { batch, k, outputs, buckets } = *self;
+        let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
+        format!("{name}<{batch:?}, {k:?} -> {outputs}{buckets}{extra}>")
+    }
+
+    fn inputs(&self, per_element: Size) -> Vec<TType> {
+        let rows = self.outputs * self.buckets.unwrap_or(1);
+        let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * per_element, DType::F32)];
+        inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
+        inputs
+    }
+
+    /// For each batch element, its rows of the weights and its slice of the second input
+    fn evaluate<'a>(
+        &self,
+        inputs: &[&'a TValue],
+        per_element: usize,
+        mut f: impl FnMut(usize, std::slice::ChunksExact<'a, f32>, &'a [f32]),
+    ) -> bool {
+        let (TValue::F32(weights), TValue::F32(values)) = (inputs[0], inputs[1]) else { return false };
+        let buckets = match (self.buckets, inputs.get(2)) {
+            (Some(_), Some(TValue::I32(buckets))) => Some(buckets),
+            (None, _) => None,
+            _ => return false,
+        };
+
+        let rows = self.outputs * self.k.get();
+        for (b, values) in values.chunks_exact(per_element).enumerate() {
+            let first = buckets.map_or(0, |buckets| buckets[b] as usize * rows);
+            f(b, weights[first..][..rows].chunks_exact(self.k.get()), values);
+        }
+
+        true
+    }
+}
+
+/// A few outputs for each batch element, each the dot product of a row of the weights with
+/// that batch element's inputs, i.e. `out[b][n] = sum_i weights[r + n][i] * x[b][i]`.
+///
+/// It is computed as the inputs are, so that they need not be read back from memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NarrowMatmul {
+    pub shape: Narrow,
     /// Whether the last input is the [`BucketOrder`] of the buckets, the order in which to
     /// compute the batch elements so that the weights of few buckets are needed at once.
     /// It doesn't change the result.
@@ -71,43 +117,27 @@ pub struct NarrowMatmul {
 
 impl OpType for NarrowMatmul {
     fn opname(&self) -> String {
-        let Self { batch, k, outputs, buckets, ordered } = *self;
-        let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
-        let ordered = if ordered { ", ordered" } else { "" };
-        format!("matmul.narrow<{batch:?}, {k:?} -> {outputs}{buckets}{ordered}>")
+        self.shape.opname("matmul.narrow", if self.ordered { ", ordered" } else { "" })
     }
 
     fn inputs(&self) -> Vec<TType> {
-        let rows = self.outputs * self.buckets.unwrap_or(1);
-        let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * self.k, DType::F32)];
-        inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
-        inputs.extend(self.ordered.then(|| TType::new(self.batch, DType::I32)));
+        let mut inputs = self.shape.inputs(self.shape.k);
+        inputs.extend(self.ordered.then(|| TType::new(self.shape.batch, DType::I32)));
         inputs
     }
 
     fn outputs(&self) -> Vec<TType> {
-        vec![TType::new(self.batch * self.outputs, DType::F32)]
+        vec![TType::new(self.shape.batch * self.shape.outputs, DType::F32)]
     }
 
     fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
-        let (TValue::F32(weights), TValue::F32(x)) = (inputs[0], inputs[1]) else { return false };
         let TValue::F32(out) = &mut outputs[0] else { return false };
-        let k = self.k.get();
 
-        for b in 0..self.batch.get() {
-            let first = match (self.buckets, inputs.get(2)) {
-                (Some(_), Some(TValue::I32(buckets))) => self.outputs * buckets[b] as usize,
-                (None, None) => 0,
-                _ => return false,
-            };
-
-            for n in 0..self.outputs {
-                let row = &weights[(first + n) * k..][..k];
-                out[b * self.outputs + n] = row.iter().zip(&x[b * k..][..k]).map(|(w, x)| w * x).sum();
+        self.shape.evaluate(&inputs, self.shape.k.get(), |b, rows, x| {
+            for (out, row) in out[b * self.shape.outputs..].iter_mut().zip(rows) {
+                *out = row.iter().zip(x).map(|(w, x)| w * x).sum();
             }
-        }
-
-        true
+        })
     }
 
     fn equals(&self, other: &TensorOp) -> bool {
@@ -115,61 +145,39 @@ impl OpType for NarrowMatmul {
     }
 }
 
-/// Gradient of the inputs of a [`NarrowMatmul`], i.e. `out[b][i] = sum_n weights[r + n][i] * grad[b][n]`,
-/// with the same weights, buckets and `r` as it.
+/// Gradient of the inputs of a [`NarrowMatmul`], i.e. `out[b][i] = sum_n weights[r + n][i] * grad[b][n]`.
 ///
 /// It is computed where the gradient of the inputs is used, so that it need not be written to memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct NarrowMatmulBwd {
-    pub batch: Size,
-    /// Inputs for each batch element
-    pub k: Size,
-    pub outputs: usize,
-    pub buckets: Option<usize>,
-}
+pub struct NarrowMatmulBwd(pub Narrow);
 
 impl OpType for NarrowMatmulBwd {
     fn opname(&self) -> String {
-        let Self { batch, k, outputs, buckets } = *self;
-        let buckets = buckets.map(|x| format!(", buckets {x}")).unwrap_or_default();
-        format!("matmul.narrow.bwd<{batch:?}, {k:?} -> {outputs}{buckets}>")
+        self.0.opname("matmul.narrow.bwd", "")
     }
 
     fn inputs(&self) -> Vec<TType> {
-        let rows = self.outputs * self.buckets.unwrap_or(1);
-        let mut inputs = vec![TType::new(self.k * rows, DType::F32), TType::new(self.batch * self.outputs, DType::F32)];
-        inputs.extend(self.buckets.map(|_| TType::new(self.batch, DType::I32)));
-        inputs
+        self.0.inputs(self.0.outputs.into())
     }
 
     fn outputs(&self) -> Vec<TType> {
-        vec![TType::new(self.batch * self.k, DType::F32)]
+        vec![TType::new(self.0.batch * self.0.k, DType::F32)]
     }
 
     fn evaluate(&self, inputs: Vec<&TValue>, mut outputs: Vec<&mut TValue>) -> bool {
-        let (TValue::F32(weights), TValue::F32(grad)) = (inputs[0], inputs[1]) else { return false };
         let TValue::F32(out) = &mut outputs[0] else { return false };
-        let k = self.k.get();
+        let k = self.0.k.get();
 
-        for b in 0..self.batch.get() {
-            let first = match (self.buckets, inputs.get(2)) {
-                (Some(_), Some(TValue::I32(buckets))) => self.outputs * buckets[b] as usize,
-                (None, None) => 0,
-                _ => return false,
-            };
-
+        self.0.evaluate(&inputs, self.0.outputs, |b, rows, grad| {
             let out = &mut out[b * k..][..k];
             out.fill(0.0);
 
-            for n in 0..self.outputs {
-                let g = grad[b * self.outputs + n];
-                for (o, w) in out.iter_mut().zip(&weights[(first + n) * k..][..k]) {
+            for (row, g) in rows.zip(grad) {
+                for (o, w) in out.iter_mut().zip(row) {
                     *o += w * g;
                 }
             }
-        }
-
-        true
+        })
     }
 
     fn equals(&self, other: &TensorOp) -> bool {
@@ -177,50 +185,32 @@ impl OpType for NarrowMatmulBwd {
     }
 }
 
-// Rewrite NxK @ KxB, where N is small, i.e. a layer with few outputs, to a `NarrowMatmul`.
+// Rewrite NxK @ KxB with a col-major lhs, where N is small, i.e. a layer with few outputs, to a
+// `NarrowMatmul`, and KxN @ NxB with a row-major lhs, i.e. the gradient of its inputs, to a
+// `NarrowMatmulBwd`. Both take the weights as N row-major rows.
 rewriterule! {
     rulename MatmulToNarrow on ir
     rewrites op (mm = [Matmul] (lhs) (rhs))
     {
-        let (rows, k) = (mm.lhs.rows, mm.lhs.cols);
+        let fwd = mm.lhs.col_mjr;
+        let (rows, k) = if fwd { (mm.lhs.rows, mm.lhs.cols) } else { (mm.lhs.cols, mm.lhs.rows) };
 
         if mm.dtype == DType::F32
             && mm.batch.get() == 1
-            && mm.lhs.col_mjr
             && mm.rhs.col_mjr
             && (2..=MAX_NARROW_OUTPUTS).contains(&rows.get())
-            && k.is_multiple_of(CUDA_WARP_SIZE.into())
+            && (!fwd || k.is_multiple_of(CUDA_WARP_SIZE.into()))
         {
             let (lhs, rhs) = (lhs.id(), rhs.id());
-            let transpose = Transpose { dtype: mm.dtype, rows, cols: k };
-            let narrow = NarrowMatmul { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None, ordered: false };
-            let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
-            ir.replace_operation(op.id(), [weights, rhs], narrow)?;
-            return Ok(true);
-        }
-    }
-}
+            let shape = Narrow { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None };
+            let weights = ir.add_op([lhs], Ok::<_, IRTrace>(Transpose { dtype: mm.dtype, rows, cols: k }))?[0];
 
-// Rewrite KxN @ NxB with a row-major lhs, where N is small, i.e. the gradient of the inputs of a
-// layer with few outputs, to a `NarrowMatmulBwd`.
-rewriterule! {
-    rulename MatmulToNarrowBwd on ir
-    rewrites op (mm = [Matmul] (lhs) (rhs))
-    {
-        let (k, rows) = (mm.lhs.rows, mm.lhs.cols);
+            if fwd {
+                ir.replace_operation(op.id(), [weights, rhs], NarrowMatmul { shape, ordered: false })?;
+            } else {
+                ir.replace_operation(op.id(), [weights, rhs], NarrowMatmulBwd(shape))?;
+            }
 
-        if mm.dtype == DType::F32
-            && mm.batch.get() == 1
-            && !mm.lhs.col_mjr
-            && mm.rhs.col_mjr
-            && (2..=MAX_NARROW_OUTPUTS).contains(&rows.get())
-        {
-            let (lhs, rhs) = (lhs.id(), rhs.id());
-            // the same as the transpose of the weights for the `NarrowMatmul`
-            let transpose = Transpose { dtype: mm.dtype, rows, cols: k };
-            let bwd = NarrowMatmulBwd { batch: mm.rhs.cols, k, outputs: rows.get(), buckets: None };
-            let weights = ir.add_op([lhs], Ok::<_, IRTrace>(transpose))?[0];
-            ir.replace_operation(op.id(), [weights, rhs], bwd)?;
             return Ok(true);
         }
     }
@@ -363,7 +353,8 @@ fn gather(
         } else {
             let order = order.filter(|_| rows.get() * cols.get() * dtype.bytes() > MIN_ORDERED_WEIGHT_BYTES);
             let buckets = Some(buckets.get());
-            let narrow = NarrowMatmul { batch, k: cols, outputs: outputs.get(), buckets, ordered: order.is_some() };
+            let shape = Narrow { batch, k: cols, outputs: outputs.get(), buckets };
+            let narrow = NarrowMatmul { shape, ordered: order.is_some() };
             let inputs = [lhs, rhs, indices].into_iter().chain(order).collect::<Vec<_>>();
             Ok(ir.add_op(inputs, Ok::<_, IRTrace>(narrow))?[0])
         }
@@ -407,7 +398,7 @@ rewriterule! {
         if valid && (2..=MAX_NARROW_OUTPUTS).contains(&outputs.get()) {
             let (weights, grad, indices) = (weights.id(), grad.id(), indices.id());
             let weights = ir.add_op([weights], Ok::<_, IRTrace>(Transpose { dtype, rows, cols }))?[0];
-            let bwd = NarrowMatmulBwd { batch, k: cols, outputs: outputs.get(), buckets: Some(divisor.get()) };
+            let bwd = NarrowMatmulBwd(Narrow { batch, k: cols, outputs: outputs.get(), buckets: Some(divisor.get()) });
             ir.replace_operation(op.id(), [weights, grad, indices], bwd)?;
             return Ok(true);
         }

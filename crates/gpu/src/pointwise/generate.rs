@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use bullet_compiler::tensor::{
-    DType, DValue, IRTrace, Size,
+    DType, DValue, IRTrace, Size, TensorOp,
     operation::{
         BroadcastAcrossDimension, CABinaryOp, GatherRows, GatherRowsBwd, PadAcrossDimension, Power,
         ReduceAcrossDimension, Reduction, ScalarConstant, Select, SelectPad, SliceAcrossDimension, SparseMatmul,
@@ -10,7 +10,7 @@ use bullet_compiler::tensor::{
 };
 
 use crate::{
-    rewrites::{NarrowMatmul, NarrowMatmulBwd},
+    rewrites::{Narrow, NarrowMatmul, NarrowMatmulBwd},
     runtime::{CUDA_WARP_SIZE, DeviceProps},
 };
 
@@ -147,31 +147,20 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             }
 
             (gather.gathered_size(), Size::from(1))
-        } else if let Some(narrow) = data.downcast::<NarrowMatmul>() {
-            // the weights, and any buckets and order, are read directly
+        } else if let Some((shape, fwd)) = narrow(data) {
+            // everything other than the inputs of a forward is read directly
             let mut read_directly = true;
             for (i, &input) in op.inputs().iter().enumerate() {
-                read_directly &= i == 1 || ir.is_input(input)?;
+                read_directly &= (fwd && i == 1) || ir.is_input(input)?;
             }
 
-            if !props.supports_warp_sum() || !ir.is_output(op.outputs()[0]) || !read_directly {
+            if !read_directly || (fwd && (!props.supports_warp_sum() || !ir.is_output(op.outputs()[0]))) {
                 return Ok(None);
             }
 
-            // the outputs of each batch element are summed over whole warps
-            (narrow.batch * narrow.k, narrow.k / CUDA_WARP_SIZE.into())
-        } else if let Some(bwd) = data.downcast::<NarrowMatmulBwd>() {
-            // the weights, gradients and any buckets are read directly
-            let mut read_directly = true;
-            for &input in op.inputs() {
-                read_directly &= ir.is_input(input)?;
-            }
-
-            if !read_directly {
-                return Ok(None);
-            }
-
-            (bwd.batch * bwd.k, bwd.k)
+            // the outputs of each batch element of a forward are summed over whole warps
+            let align = if fwd { shape.k / CUDA_WARP_SIZE.into() } else { shape.k };
+            (shape.batch * shape.k, align)
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             if reduce.reduction() != Reduction::Sum || !ir.is_output(op.outputs()[0]) {
                 return Ok(None);
@@ -398,59 +387,43 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
             out_buf_map.get(&out).unwrap().gather_rows_bwd(indices, values, *gather);
 
             handled_writes.insert(out);
-        } else if let Some(narrow) = data.downcast::<NarrowMatmul>() {
+        } else if let Some((shape, fwd)) = narrow(data) {
             let out = op.outputs()[0];
             let weights = *inp_buf_map.get(&op.inputs()[0]).unwrap();
-            let Some(x) = get_val(op.inputs()[1], &mapping)? else { return Ok(None) };
-            let dest = *out_buf_map.get(&out).unwrap();
-            handled_writes.insert(out);
 
-            // with the vector of inputs `i` of batch element `b`
-            let k = i32::try_from(narrow.k.get() / p2actual).unwrap();
-            let outputs = i32::try_from(narrow.outputs).unwrap();
+            // with the vector of inputs `i` of batch element `b`, the index in the weights for output `n`
+            let k = i32::try_from(shape.k.get() / p2actual).unwrap();
+            let outputs = i32::try_from(shape.outputs).unwrap();
             let (b, i) = builder.tid().div_rem(k);
-            let first = narrow.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
+            let first = shape.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
+            let idx = |n: i32| match first {
+                Some(first) => (first + n) * k + i,
+                None => i + n * k,
+            };
 
-            if narrow.ordered {
-                let order = inp_buf_map.get(op.inputs().last().unwrap()).unwrap();
-                builder.ir().order_by(order.node(), usize::try_from(k).unwrap()).unwrap();
-            }
+            if fwd {
+                let Some(x) = get_val(op.inputs()[1], &mapping)? else { return Ok(None) };
+                handled_writes.insert(out);
 
-            let vals = (0..outputs).map(|n| {
-                let idx = match first {
-                    Some(first) => (first + n) * k + i,
-                    None => i + n * k,
-                };
+                if data.downcast::<NarrowMatmul>().unwrap().ordered {
+                    let order = inp_buf_map.get(op.inputs().last().unwrap()).unwrap();
+                    builder.ir().order_by(order.node(), usize::try_from(k).unwrap()).unwrap();
+                }
 
-                weights.read(idx, p2size) * x
-            });
-
-            dest.warp_sums_atomic_add(b * outputs, &vals.collect::<Vec<_>>());
-        } else if let Some(bwd) = data.downcast::<NarrowMatmulBwd>() {
-            let weights = *inp_buf_map.get(&op.inputs()[0]).unwrap();
-            let grad = *inp_buf_map.get(&op.inputs()[1]).unwrap();
-
-            // with the vector of inputs `i` of batch element `b`
-            let k = i32::try_from(bwd.k.get() / p2actual).unwrap();
-            let outputs = i32::try_from(bwd.outputs).unwrap();
-            let (b, i) = builder.tid().div_rem(k);
-            let first = bwd.buckets.map(|_| inp_buf_map.get(&op.inputs()[2]).unwrap().read(b, 0) * outputs);
-
-            let mut sum = None;
-            for n in 0..outputs {
-                let idx = match first {
-                    Some(first) => (first + n) * k + i,
-                    None => i + n * k,
-                };
+                let vals = (0..outputs).map(|n| weights.read(idx(n), p2size) * x).collect::<Vec<_>>();
+                out_buf_map.get(&out).unwrap().warp_sums_atomic_add(b * outputs, &vals);
+            } else {
+                let grad = *inp_buf_map.get(&op.inputs()[1]).unwrap();
 
                 // the weights are shared by all batch elements, and the gradients by all inputs
-                let g = grad.read_cached(b * outputs + n, 0);
-                let g = if p2size > 0 { g.broadcast(p2size) } else { g };
-                let term = weights.read_cached(idx, p2size) * g;
-                sum = Some(sum.map_or(term, |sum| sum + term));
-            }
+                let terms = (0..outputs).map(|n| {
+                    let g = grad.read_cached(b * outputs + n, 0);
+                    let g = if p2size > 0 { g.broadcast(p2size) } else { g };
+                    weights.read_cached(idx(n), p2size) * g
+                });
 
-            mapping.insert(op.outputs()[0], sum.unwrap());
+                mapping.insert(out, terms.reduce(|sum, term| sum + term).unwrap());
+            }
         } else if let Some(reduce) = data.downcast::<ReduceAcrossDimension>() {
             let out = op.outputs()[0];
             let Some(value) = get_val(op.inputs()[0], &mapping)? else { return Ok(None) };
@@ -497,6 +470,14 @@ pub fn generate(sub: &SubGraph, props: &DeviceProps) -> Result<Option<(Pointwise
     builder.ir().eliminate_common_subexprs()?;
 
     Ok(Some((builder.inner(), p2size > 0)))
+}
+
+/// The shape of a [`NarrowMatmul`] or [`NarrowMatmulBwd`], and whether it is the former
+fn narrow(data: &TensorOp) -> Option<(Narrow, bool)> {
+    match data.downcast::<NarrowMatmul>() {
+        Some(fwd) => Some((fwd.shape, true)),
+        None => data.downcast::<NarrowMatmulBwd>().map(|bwd| (bwd.0, false)),
+    }
 }
 
 #[cfg(test)]
