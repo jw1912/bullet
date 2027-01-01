@@ -572,6 +572,30 @@ mod tests {
         assert!(!emitted(32, Some(32), true), "index not uniform across the wave");
     }
 
+    /// Threads of sparse matmuls on CUDA are laid out by slices of 128 rows, if there are several
+    #[test]
+    fn sparse_matmuls_laid_out_by_slices() {
+        let sliced = |rows: usize, props: DeviceProps| {
+            let matmul = SparseMatmul::new(DType::F32, 4usize, rows, 8usize, rows, 0, 2usize).unwrap();
+
+            let b = IRBuilder::default();
+            let w = b.add_input(rows * 8, DType::F32);
+            let i = b.add_input(4 * 2, DType::I32);
+            let out = b.add_op([w, i], matmul).unwrap()[0];
+            let sub = SubGraph::new(b.build([out]), vec![w.node(), i.node()], vec![out.node()]).unwrap();
+
+            let ir = super::generate(&sub, &props).unwrap().unwrap().0;
+            ir.source_code("kernel", &props).unwrap().contains("laid out by slices")
+        };
+
+        assert!(sliced(256, props()));
+        assert!(sliced(384, props()));
+        assert!(!sliced(128, props()), "a single slice");
+        assert!(!sliced(96, props()), "not whole slices");
+        assert!(!sliced(256, DeviceProps::testing(Dialect::CudaHip, Some(32), true)), "ROCm");
+        assert!(!sliced(256, DeviceProps::testing(Dialect::Msl, Some(32), false)), "Metal");
+    }
+
     #[cfg(any(feature = "cuda", feature = "rocm", feature = "metal"))]
     fn make_axby(props: &DeviceProps, size: usize) -> Result<KernelSrc, IRTrace> {
         let builder = IRBuilder::default();

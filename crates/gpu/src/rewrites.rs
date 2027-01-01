@@ -460,8 +460,9 @@ mod tests {
         let device = Device::<Cuda>::new(0)?;
         let stream = device.new_stream()?;
 
-        // reductions are over 1, 2, and 4 element vectors respectively
-        for hl in [32, 64, 128, 256] {
+        // reductions are over 1, 2, and 4 element vectors respectively, and the
+        // accumulators of the last two are laid out by slices of rows
+        for hl in [32, 64, 128, 256, 512] {
             for buckets in [1, 8] {
                 let (ir, inputs) = network(hl, buckets).unwrap();
                 let expected = ir.evaluate(inputs.clone()).unwrap().unwrap();
