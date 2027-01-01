@@ -182,6 +182,7 @@ impl From<RangerParams> for RangerLookaheadParams<RAdamParams> {
             inner: RAdamParams {
                 beta1: value.beta1,
                 beta2: value.beta2,
+                epsilon: 1e-8,
                 n_sma_threshold: 5.0,
                 decay: value.decay,
                 clip: Some((value.min_weight, value.max_weight)),
