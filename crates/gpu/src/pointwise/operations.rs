@@ -24,6 +24,8 @@ pub struct MemIO {
 pub enum PointwiseOp {
     Buffer(DType, Size),
     Read(MemIO),
+    /// Same as `Read`, of data shared by many threads, so (mostly) read from cache
+    ReadCached(MemIO),
     ConditionalRead(MemIO, DValue),
     Write(MemIO),
     #[allow(unused)]
@@ -31,6 +33,9 @@ pub enum PointwiseOp {
     /// Sum a value over all elements held by all threads of a warp,
     /// then atomically add that to memory once per warp
     WarpSumAtomicAdd(MemIO),
+    /// Same as `WarpSumAtomicAdd` for each of `count` values at once, into consecutive
+    /// elements starting from the index
+    WarpSumsAtomicAdd(MemIO, u8),
     Unary {
         ty: DType,
         p2size: u8,
@@ -100,7 +105,7 @@ impl Operation<PType> for PointwiseOp {
 
     fn inputs(&self) -> Vec<PType> {
         match *self {
-            Self::Read(io) => {
+            Self::Read(io) | Self::ReadCached(io) => {
                 vec![PType::Pointer(io.buf_ty), PType::Variable { ty: DType::I32, p2size: 0 }]
             }
             Self::ConditionalRead(io, _) => {
@@ -116,6 +121,11 @@ impl Operation<PType> for PointwiseOp {
                     PType::Variable { ty: DType::I32, p2size: 0 },
                     PType::Variable { ty: io.buf_ty, p2size: io.p2size },
                 ]
+            }
+            Self::WarpSumsAtomicAdd(io, count) => {
+                let mut inputs = vec![PType::Pointer(io.buf_ty), PType::Variable { ty: DType::I32, p2size: 0 }];
+                inputs.extend(std::iter::repeat_n(PType::Variable { ty: io.buf_ty, p2size: io.p2size }, count.into()));
+                inputs
             }
             Self::Unary { ty, p2size, .. } => vec![PType::Variable { ty, p2size }],
             Self::Binary { ty, p2size, .. } => vec![PType::Variable { ty, p2size }; 2],
@@ -139,11 +149,12 @@ impl Operation<PType> for PointwiseOp {
     fn outputs(&self) -> Vec<PType> {
         match *self {
             Self::Buffer(ty, _) => vec![PType::Pointer(ty)],
-            Self::Read(io) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
+            Self::Read(io) | Self::ReadCached(io) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
             Self::ConditionalRead(io, _) => vec![PType::Variable { ty: io.buf_ty, p2size: io.p2size }],
             Self::Write(_)
             | Self::AtomicAdd(_)
             | Self::WarpSumAtomicAdd(_)
+            | Self::WarpSumsAtomicAdd(_, _)
             | Self::SpMMT { .. }
             | Self::GatherRowsBwd { .. }
             | Self::Stage(_)

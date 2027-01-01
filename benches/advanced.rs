@@ -6,6 +6,8 @@ Run with
 
 The batch is prepared from `data/viri.vf` on the first run and cached
 in `data/bench/`, pass `-- --prepare` to prepare it again.
+
+Pass `-- --no-buckets` to benchmark the network without output buckets.
 */
 mod common;
 
@@ -23,7 +25,7 @@ use bullet_lib::{
     wdl,
 };
 use bullet_trainer::{
-    model::{InitSettings, ModelDefinition, ModelInputs, ModelWeights},
+    model::{InitSettings, ModelDefinition, ModelInputs, ModelNode, ModelWeights},
     optimiser::{
         Optimiser,
         adam::{AdamW, AdamWParams},
@@ -66,6 +68,9 @@ const SETTINGS: BenchSettings =
     BenchSettings { batch_size: 16_384 * 8, warmup_steps: 20, steps_per_trial: 200, trials: 5, learning_rate: 0.001 };
 
 fn main() {
+    let no_buckets = std::env::args().any(|arg| arg == "--no-buckets");
+    let buckets = if no_buckets { 1 } else { OUTPUT_BUCKETS };
+
     let pp = inputs::PawnPawnInputs::new(inputs::three_file_band_mask());
     let psqt = ChessBucketsMirrored::new(BUCKET_LAYOUT);
     let output_buckets = MaterialCount::<OUTPUT_BUCKETS>;
@@ -88,9 +93,10 @@ fn main() {
             let mut l0_psqt = builder.new_weights("l0/psqt", (L1, psqt.num_inputs()), psqt_init);
             l0_psqt = l0_psqt + l0f.repeat(psqt.num_inputs() / 768);
 
-            let l1 = builder.new_affine("l1/", L1, OUTPUT_BUCKETS * L2);
-            let l2 = builder.new_affine("l2/", L2 * 2, OUTPUT_BUCKETS * L3);
-            let l3 = builder.new_affine("l3/", L3, OUTPUT_BUCKETS);
+            let l1 = builder.new_affine("l1/", L1, buckets * L2);
+            let l2 = builder.new_affine("l2/", L2 * 2, buckets * L3);
+            let l3 = builder.new_affine("l3/", L3, buckets);
+            let output_buckets = (!no_buckets).then_some(output_buckets);
 
             let ft = |pp, psqt, start, end| {
                 (l0_pp.slice(start, end).forward(pp) + l0_psqt.slice_rows(start, end).matmul(psqt)).crelu()
@@ -101,13 +107,13 @@ fn main() {
 
             let l0_out_norm = l0_out.reduce_sum_rows() / (L1 as f32);
 
-            let l1_out = l1.forward(l0_out).select(output_buckets);
+            let l1_out = select(l1.forward(l0_out), output_buckets);
             let hl2 = l1_out.concat(l1_out.abs_pow(2.0)).crelu();
 
-            let l2_out = l2.forward(hl2).select(output_buckets);
+            let l2_out = select(l2.forward(hl2), output_buckets);
             let hl3 = l2_out.crelu();
 
-            let l3_out = l3.forward(hl3).select(output_buckets);
+            let l3_out = select(l3.forward(hl3), output_buckets);
 
             let loss = l3_out.sigmoid().squared_error(target);
 
@@ -137,5 +143,10 @@ fn main() {
         common::first_batch(ReadMapLoader::new(reader, mapper, 8), SETTINGS.batch_size)
     });
 
-    common::bench_training_step("advanced", &mut optimiser, &batch, &SETTINGS);
+    let name = if no_buckets { "advanced (no buckets)" } else { "advanced" };
+    common::bench_training_step(name, &mut optimiser, &batch, &SETTINGS);
+}
+
+fn select<'a>(x: ModelNode<'a>, buckets: Option<ModelNode<'a>>) -> ModelNode<'a> {
+    buckets.map_or(x, |buckets| x.select(buckets))
 }

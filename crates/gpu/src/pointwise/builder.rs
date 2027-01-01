@@ -127,6 +127,13 @@ impl<'a> PointwiseBuf<'a> {
         PointwiseNode { builder: self.builder, node }
     }
 
+    /// Same as [`PointwiseBuf::read`], of data shared by many threads, so (mostly) read from cache
+    pub fn read_cached(self, idx: impl CoercesToPointwiseNode<'a>, p2size: u8) -> PointwiseNode<'a> {
+        let idx = self.index(idx);
+        let node = self.builder.add(|ir| ir.read_cached(self.node, idx, p2size));
+        PointwiseNode { builder: self.builder, node }
+    }
+
     pub fn conditional_read(
         self,
         idx: impl CoercesToPointwiseNode<'a>,
@@ -160,6 +167,14 @@ impl<'a> PointwiseBuf<'a> {
     pub fn warp_sum_atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, val: PointwiseNode<'a>) {
         let idx = self.index(idx);
         self.builder.ir().warp_sum_atomic_add(self.node, idx, val.node).unwrap();
+    }
+
+    /// Same as [`PointwiseBuf::warp_sum_atomic_add`] for each of `vals`, into consecutive
+    /// elements starting from `idx`, which is cheaper than summing each separately
+    pub fn warp_sums_atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, vals: &[PointwiseNode<'a>]) {
+        let idx = self.index(idx);
+        let vals = vals.iter().map(|x| x.node).collect::<Vec<_>>();
+        self.builder.ir().warp_sums_atomic_add(self.node, idx, &vals).unwrap();
     }
 
     /// Apply `gather(self, indices)`, where `self` holds the matrix and `indices` the

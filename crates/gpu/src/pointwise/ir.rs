@@ -53,6 +53,8 @@ pub struct PointwiseIR {
     staged: usize,
     /// Destinations of each `SumRows`
     row_sums: Vec<NodeId>,
+    /// The order to handle batch elements in, alongside the number of threads for each
+    order: Option<(NodeId, usize)>,
 }
 
 impl PointwiseIR {
@@ -74,6 +76,7 @@ impl PointwiseIR {
             sorted_bwds: Vec::new(),
             staged: 0,
             row_sums: Vec::new(),
+            order: None,
         })
     }
 
@@ -102,6 +105,22 @@ impl PointwiseIR {
     }
 
     pub fn read(&mut self, buf: NodeId, idx: NodeId, p2size: u8) -> Result<NodeId, IRError> {
+        self.read_with(buf, idx, p2size, PointwiseOp::Read)
+    }
+
+    /// Same as [`PointwiseIR::read`], of data shared by many threads, which therefore counts
+    /// for little in the memory cost, see [`PointwiseIR::estimate_memory_cost`]
+    pub fn read_cached(&mut self, buf: NodeId, idx: NodeId, p2size: u8) -> Result<NodeId, IRError> {
+        self.read_with(buf, idx, p2size, PointwiseOp::ReadCached)
+    }
+
+    fn read_with(
+        &mut self,
+        buf: NodeId,
+        idx: NodeId,
+        p2size: u8,
+        op: impl FnOnce(MemIO) -> PointwiseOp,
+    ) -> Result<NodeId, IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -113,7 +132,7 @@ impl PointwiseIR {
         let io = MemIO { buf_ty, p2size };
 
         self.read_from.insert(buf);
-        self.ir.add_op([buf, idx], PointwiseOp::Read(io)).map(|x| x[0])
+        self.ir.add_op([buf, idx], op(io)).map(|x| x[0])
     }
 
     pub fn conditional_read(
@@ -184,6 +203,31 @@ impl PointwiseIR {
         self.accumulate(buf, idx, val, PointwiseOp::WarpSumAtomicAdd)
     }
 
+    /// Same as [`PointwiseIR::warp_sum_atomic_add`] for each of `vals`, into consecutive
+    /// elements starting from `idx`
+    pub fn warp_sums_atomic_add(&mut self, buf: NodeId, idx: NodeId, vals: &[NodeId]) -> Result<(), IRError> {
+        if !self.size.is_multiple_of(CUDA_WARP_SIZE.into()) {
+            return Err("Warp sums require whole warps!".into());
+        }
+
+        let count = u8::try_from(vals.len()).ok().filter(|&x| x > 0 && usize::from(x) <= CUDA_WARP_SIZE);
+        let Some(count) = count else { return Err("Unsupported number of warp sums!".into()) };
+
+        let mut io = None;
+        for &val in vals {
+            let this = self.accumulated_io(buf, idx, val)?;
+            if io.is_some_and(|io| io != this) {
+                return Err("Mismatched types!".into());
+            }
+            io = Some(this);
+        }
+
+        self.written_to.insert(buf);
+        self.needs_zero.insert(buf);
+        let inputs = [buf, idx].into_iter().chain(vals.iter().copied()).collect::<Vec<_>>();
+        self.ir.add_op(inputs, PointwiseOp::WarpSumsAtomicAdd(io.unwrap(), count)).map(|_| ())
+    }
+
     fn accumulate(
         &mut self,
         buf: NodeId,
@@ -191,6 +235,13 @@ impl PointwiseIR {
         val: NodeId,
         op: impl FnOnce(MemIO) -> PointwiseOp,
     ) -> Result<(), IRError> {
+        let io = self.accumulated_io(buf, idx, val)?;
+        self.written_to.insert(buf);
+        self.needs_zero.insert(buf);
+        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
+    }
+
+    fn accumulated_io(&self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<MemIO, IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -207,11 +258,7 @@ impl PointwiseIR {
             return Err("Mismatched buffer and value types!".into());
         }
 
-        let io = MemIO { buf_ty, p2size };
-
-        self.written_to.insert(buf);
-        self.needs_zero.insert(buf);
-        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
+        Ok(MemIO { buf_ty, p2size })
     }
 
     pub fn broadcast(&mut self, node: NodeId, p2size: u8) -> Result<NodeId, IRError> {
@@ -385,6 +432,25 @@ impl PointwiseIR {
         Ok(())
     }
 
+    /// Handle batch elements, each of `per_element` threads, in the order given by `buf`, a permutation of
+    /// the batch - only a hint, as this doesn't change the result. With more than one order, the first is used.
+    pub fn order_by(&mut self, buf: NodeId, per_element: usize) -> Result<(), IRError> {
+        let PType::Pointer(DType::I32) = self.ir.node(buf)?.ty() else {
+            return Err("Order must be a buffer of integers!".into());
+        };
+
+        if !self.size.get().is_multiple_of(per_element) || !per_element.is_multiple_of(CUDA_WARP_SIZE) {
+            return Err("Batch elements must each be whole warps!".into());
+        }
+
+        if self.order.is_none() {
+            self.read_from.insert(buf);
+            self.order = Some((buf, per_element));
+        }
+
+        Ok(())
+    }
+
     /// Accumulate `value` into `buf[row]`, only in kernels with a `SparseMatmulBwdSorted`
     pub fn sum_rows(&mut self, buf: NodeId, value: NodeId) -> Result<(), IRError> {
         self.ir.add_op([value], PointwiseOp::SumRows(self.row_sums.len()))?;
@@ -492,6 +558,9 @@ impl PointwiseIR {
         let name = |id: NodeId| format!("n{}", id.inner());
         let mut code = String::new();
         let slices = self.spmm_slices(props);
+        // sorted backwards have their own layout
+        let cuda = props.dialect() == Dialect::CudaHip && !props.is_rocm();
+        let order = self.order.filter(|_| self.sorted_bwds.is_empty() && cuda);
 
         for op_id in self.ir.topo_order_ops().unwrap() {
             let op = self.ir.op(op_id).unwrap();
@@ -499,23 +568,47 @@ impl PointwiseIR {
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
                 let mut src = match op.data() {
                     PointwiseOp::ThreadId if !self.sorted_bwds.is_empty() => "const int OUT1 = tid;".to_string(),
-                    PointwiseOp::ThreadId if slices.is_some() => {
-                        let (rows, slice) = slices.unwrap();
+                    PointwiseOp::ThreadId if slices.is_some() || order.is_some() => {
                         let size = self.size.get();
-                        let per_slice = size / rows * slice;
-                        format!(
+                        let mut src = format!(
                             "\
 const int idx_in_grid = blockIdx.x + blockIdx.y * gridDim.x + blockIdx.z * gridDim.x * gridDim.y;
 const int UNIQ1 = idx_in_grid * blockDim.x + threadIdx.x;
 if (UNIQ1 >= {size}) return;
+"
+                        );
+
+                        let laid_out = if let Some((rows, slice)) = slices {
+                            let per_slice = size / rows * slice;
+                            src += &format!(
+                                "\
 // laid out by slices of rows, which are each handled for every position in turn
-const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * {slice} + UNIQ1 % {slice};"
-                        )
+const int UNIQ2 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * {slice} + UNIQ1 % {slice};
+"
+                            );
+                            "UNIQ2"
+                        } else {
+                            "UNIQ1"
+                        };
+
+                        if let Some((buf, per)) = order {
+                            let buf = name(buf);
+                            src += &format!(
+                                "\
+// with batch elements in the given order
+const int OUT1 = {buf}[{laid_out} / {per}] * {per} + {laid_out} % {per};"
+                            );
+                        } else {
+                            src += &format!("const int OUT1 = {laid_out};");
+                        }
+
+                        src
                     }
                     &data => code_str(data, self.size, props).unwrap(),
                 };
 
-                for (i, &id) in op.inputs().iter().enumerate() {
+                // in reverse, so that e.g. `IN1` doesn't replace the start of `IN10`
+                for (i, &id) in op.inputs().iter().enumerate().rev() {
                     src = src.replace(&format!("IN{}", i + 1), &name(id));
                 }
 
@@ -603,8 +696,15 @@ const int OUT1 = UNIQ1 % {per_slice} / {slice} * {rows} + UNIQ1 / {per_slice} * 
                     let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
                     cost += estcost(bytes_per_thread, io.p2size);
                 }
+                P::ReadCached(io) => {
+                    let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
+                    cost += estcost(bytes_per_thread, io.p2size).div_ceil(CUDA_WARP_SIZE);
+                }
                 P::WarpSumAtomicAdd(io) => {
                     cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);
+                }
+                P::WarpSumsAtomicAdd(io, count) => {
+                    cost += (usize::from(count) * estcost(io.buf_ty.bytes(), 0)).div_ceil(CUDA_WARP_SIZE);
                 }
                 P::GatherRows { ty, p2size, .. } => {
                     let bytes_per_thread = ty.bytes() * 2usize.pow(u32::from(p2size));

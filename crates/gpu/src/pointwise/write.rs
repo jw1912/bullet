@@ -113,7 +113,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
         PointwiseOp::SumRows(i) => Some(format!("sum{i} += IN1;")),
         PointwiseOp::Div => Some("const int OUT1 = IN1 / IN2;".into()),
         PointwiseOp::Rem => Some("const int OUT1 = IN1 % IN2;".into()),
-        PointwiseOp::Read(io) => {
+        PointwiseOp::Read(io) | PointwiseOp::ReadCached(io) => {
             let ty = tystr(io.buf_ty);
             if io.p2size == 0 {
                 Some(format!("const {ty} OUT1 = IN1[IN2];"))
@@ -184,6 +184,53 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                 if (threadIdx.x % {CUDA_WARP_SIZE} == 0) {}",
                 dialect.atomic_add("IN1 + IN2", "UNIQ1")
             ))
+        }
+        PointwiseOp::WarpSumsAtomicAdd(io, count) => {
+            assert!(props.supports_warp_sum());
+            let ty = tystr(io.buf_ty);
+            let count = usize::from(count);
+            let padded = count.next_power_of_two();
+            let sum = |i: usize| match io.p2size {
+                0 => Some(format!("IN{i}")),
+                1 => Some(format!("IN{i}.x + IN{i}.y")),
+                2 => Some(format!("(IN{i}.x + IN{i}.y) + (IN{i}.z + IN{i}.w)")),
+                3.. => None,
+            };
+
+            let mut code = format!("const int UNIQlane = threadIdx.x % {CUDA_WARP_SIZE};\n");
+            for i in 0..padded {
+                let val = if i < count { sum(i + 3)? } else { "0".to_string() };
+                code += &format!("const {ty} UNIQs0_{i} = {val};\n");
+            }
+
+            // Halve the values each lane holds at each step: lanes keep the odd values if the offset
+            // is set in their index and swap the rest with their partner, so that all values are summed
+            // with `padded - 1` shuffles rather than 5 each, and lane `i` then holds the sum of value `i`
+            for step in 0..padded.trailing_zeros() {
+                let offset = 1 << step;
+                code += &format!("const bool UNIQhi{step} = UNIQlane & {offset};\n");
+                for i in 0..padded >> (step + 1) {
+                    let (lo, hi) = (format!("UNIQs{step}_{}", 2 * i), format!("UNIQs{step}_{}", 2 * i + 1));
+                    let keep = format!("UNIQhi{step} ? {hi} : {lo}");
+                    let send = format!("UNIQhi{step} ? {lo} : {hi}");
+                    let next = step + 1;
+                    code += &format!(
+                        "const {ty} UNIQs{next}_{i} = ({keep}) + __shfl_xor_sync(0xffffffff, {send}, {offset});\n"
+                    );
+                }
+            }
+
+            // and so a single atomic adds every value, to consecutive elements
+            let last = padded.trailing_zeros();
+            code += &format!(
+                "\
+                {ty} UNIQsum = UNIQs{last}_0;
+                for (int i = {padded}; i < {CUDA_WARP_SIZE}; i *= 2) UNIQsum += __shfl_xor_sync(0xffffffff, UNIQsum, i);
+                if (UNIQlane < {count}) {}",
+                dialect.atomic_add("IN1 + IN2 + UNIQlane", "UNIQsum")
+            );
+
+            Some(code)
         }
         PointwiseOp::Constant { value, p2size } => {
             let ty = tystr(value.dtype());
